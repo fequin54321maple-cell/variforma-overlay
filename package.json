@@ -1,0 +1,13 @@
+{
+  "name": "variforma-overlay",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 5180",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host 127.0.0.1 --port 4180",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  }
+}
