@@ -5,7 +5,8 @@ import { simulateNc, buildPasses, rollerDisks, defaultTool, type NcProgramSim, t
 import { DiskField, autoAlignZ, innerSamples, formedThickness, type FormedPoint, type InnerSample } from "./core/contact";
 import { parseSpinWorkbook, type SpinSpec } from "./core/xls";
 import { buildStationRows, flangeODs, type StationRow } from "./core/stations";
-import { buildDxf, downloadBlob, type DxfLayerPoly } from "./core/export";
+import { buildDxf, type DxfLayerPoly } from "./core/export";
+import { saveFile } from "./core/saveFile";
 import { demoProfile, demoNc, demoSpec } from "./core/demo";
 
 const LS_KEY = "variforma-overlay-v1";
@@ -423,6 +424,14 @@ function loadDemo() {
 }
 
 // ---------------- exportación ----------------
+function dataUrlToBlob(url: string): Blob {
+  const i = url.indexOf(",");
+  const mime = /data:([^;]+)/.exec(url.slice(0, i))?.[1] || "application/octet-stream";
+  const bin = atob(url.slice(i + 1));
+  const arr = new Uint8Array(bin.length);
+  for (let k = 0; k < bin.length; k++) arr[k] = bin.charCodeAt(k);
+  return new Blob([arr], { type: mime });
+}
 function exportPng() {
   const mul = 3;
   const W = canvas.clientWidth, H = canvas.clientHeight;
@@ -438,7 +447,9 @@ function exportPng() {
   if (ph) ph.scale /= mul;
   S.cursor = cur;
   Object.assign(view, sv);
-  off.toBlob((b) => { if (b) downloadBlob(b, "variforma_overlay_" + (prefs.light ? "plano_claro" : "oscuro") + ".png", "image/png"); }, "image/png");
+  // toDataURL es síncrono: conserva el gesto del clic para abrir "Guardar como" / compartir.
+  const blob = dataUrlToBlob(off.toDataURL("image/png"));
+  void saveFile(blob, { suggestedName: "variforma_overlay_" + (prefs.light ? "plano_claro" : "oscuro") + ".png", mime: "image/png", ext: ".png", description: "Imagen PNG" });
 }
 
 function envelopePolyline(): P2[] {
@@ -466,7 +477,7 @@ function exportDxf() {
     const a = r.at; const e = { z: a.z + r.n.z * r.stp, r: a.r + r.n.r * r.stp };
     polys.push({ layer: "COTAS_ESTACIONES", pts: [a, e] });
   }
-  downloadBlob(buildDxf(polys, { diameter: true }), "variforma_overlay_1a1.dxf", "application/dxf");
+  void saveFile(buildDxf(polys, { diameter: true }), { suggestedName: "variforma_overlay_1a1.dxf", mime: "application/dxf", ext: ".dxf", description: "Dibujo DXF" });
 }
 
 // ---------------- UI ----------------
