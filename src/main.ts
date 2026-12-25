@@ -8,6 +8,7 @@ import { buildStationRows, flangeODs, type StationRow } from "./core/stations";
 import { buildDxf, type DxfLayerPoly } from "./core/export";
 import { saveFile } from "./core/saveFile";
 import { demoProfile, demoNc, demoSpec } from "./core/demo";
+import { renderImgMode, setStpGetter, imgModeResize, imgModeDebug } from "./imgMode";
 
 const LS_KEY = "variforma-overlay-v1";
 const PASS_COLORS = ["#60a5fa", "#f59e0b", "#a78bfa", "#34d399", "#f472b6", "#facc15", "#22d3ee", "#fb7185"];
@@ -482,17 +483,40 @@ function exportDxf() {
 
 // ---------------- UI ----------------
 const app = document.getElementById("app")!;
+let appMode: "overlay" | "img" = "overlay";
+setStpGetter(() => (S.profile ? { name: S.profileName, inner: S.profile.inner.map((p) => ({ z: mapZ(p.z), r: p.r })) } : null));
+function modeTabs(): string {
+  return '<div class="modetabs" role="tablist"><button class="btn small ' + (appMode === "overlay" ? "on" : "") + '" id="modeOverlay" role="tab">Overlay .STP + .NCD</button>' +
+    '<button class="btn small ' + (appMode === "img" ? "on" : "") + '" id="modeImg" role="tab">✏️ Plano (Imagen) → DXF 1:1</button></div>';
+}
+function bindModeTabs() {
+  const a = document.getElementById("modeOverlay"); if (a) a.onclick = () => { if (appMode !== "overlay") { appMode = "overlay"; renderAll(); } };
+  const b = document.getElementById("modeImg"); if (b) b.onclick = () => { if (appMode !== "img") { appMode = "img"; renderAll(); } };
+}
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]!));
 const fmt = (v: number | null | undefined, d = 2) => (v == null || !Number.isFinite(v) ? "—" : v.toFixed(d));
 const statusTxt = (s: StationRow["status"]) => ({ ok: "OK", warn: "Alerta", bad: "Revisar", na: "—" }[s]);
 
 function renderAll() {
+  if (appMode === "img") {
+    app.innerHTML = `
+  <header class="top">
+    <h1>Variforma Overlay CAD</h1>
+    <span class="sub">Plano (imagen) → DXF 1:1 · todo local en tu navegador</span>
+    <span class="spacer"></span>
+    ${modeTabs()}
+  </header>`;
+    bindModeTabs();
+    renderImgMode();
+    return;
+  }
   const tools = S.sim?.tools || [];
   app.innerHTML = `
   <header class="top">
     <h1>Variforma Overlay CAD</h1>
     <span class="sub">STP + NC + hoja de Spinning · todo local en tu navegador</span>
     <span class="spacer"></span>
+    ${modeTabs()}
     <button class="btn primary" id="demo">Demo genérica</button>
   </header>
   <div class="layout" id="layout">
@@ -604,6 +628,7 @@ function renderAll() {
 function updateReadout() { const el = document.getElementById("readout"); if (el) el.textContent = cursorReadout(); }
 
 function bindUI() {
+  bindModeTabs();
   const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
   $("demo").onclick = () => loadDemo();
   ($("fStep") as HTMLInputElement).onchange = (e) => handleFiles((e.target as HTMLInputElement).files || []);
@@ -652,7 +677,7 @@ function bindUI() {
   window.addEventListener("drop", (e) => { e.preventDefault(); lay.classList.remove("drop-hint"); if (e.dataTransfer?.files?.length) handleFiles(e.dataTransfer.files); });
 }
 
-window.addEventListener("resize", () => { view.fitted = false; draw(); });
+window.addEventListener("resize", () => { if (appMode === "img") { imgModeResize(); return; } view.fitted = false; draw(); });
 renderAll();
 
 // API de prueba (solo lectura de estado)
@@ -661,4 +686,6 @@ renderAll();
   setTools: (t: ToolTable) => { prefs.tools = { ...prefs.tools, ...t }; savePrefs(); recompute(); renderAll(); },
   setDz: (dz: number) => { S.dzAuto = dz; S.dzFine = 0; recompute(false); renderAll(); },
   setPasses: (ids: number[]) => { for (const p of S.passes) S.passOn[p.id] = ids.includes(p.id); recompute(false); renderAll(); },
+  img: imgModeDebug,
+  mode: () => appMode,
 };

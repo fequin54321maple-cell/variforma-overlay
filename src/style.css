@@ -72,3 +72,15 @@ footer { color: var(--muted); font-size: 12px; padding: 8px 14px 20px; text-alig
 .save-dialog input { width: 100%; box-sizing: border-box; font-size: 16px; padding: 9px 10px; border-radius: 9px; border: 1px solid var(--line, #334155); background: var(--panel2, #0f172a); color: inherit; }
 .save-hint { margin: 0; font-size: 12px; color: var(--muted, #94a3b8); }
 .save-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
+
+/* Selector de modo y asistente Plano (Imagen) → DXF 1:1 */
+.modetabs { display: inline-flex; gap: 6px; flex-wrap: wrap; }
+.steps { margin-bottom: 10px; }
+.stepb { flex: 1 1 auto; }
+canvas#imView { display: block; width: 100%; height: 68vh; min-height: 340px; touch-action: none; cursor: crosshair; -webkit-user-select: none; user-select: none; }
+@media (max-width: 900px) { canvas#imView { height: 56vh; min-height: 300px; } }
+.hint { margin: 8px 0; }
+.sel { background: #0b1426; border: 1px solid var(--line); border-radius: 7px; padding: 6px; min-height: 34px; }
+input#imMm { width: 100px; background: #0b1426; border: 1px solid var(--line); border-radius: 7px; padding: 6px; min-height: 34px; font-size: 16px; }
+.ptlist { margin-top: 6px; }
+.ptlist td .btn { min-height: 26px; padding: 0 7px; }
