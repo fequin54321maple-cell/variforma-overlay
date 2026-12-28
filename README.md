@@ -13,6 +13,7 @@ Todo se procesa localmente en el navegador: ningún archivo se sube a servidores
 - Foto de plantilla opcional con opacidad, tamaño, giro y espejo.
 - **Plano claro (CAD)**, exportación **PNG** de alta resolución y **DXF 1:1** (X = Z, Y = ØX en mm) para Variforma Studio v2.
 - Botón **Demo genérica** con perfil y NC inventados.
+- **Plano (PDF / Imagen) → DXF 1:1**: abre PDF multipágina o imágenes PNG/JPG/WebP, recorta, calibra y extrae el contorno con Varita Mágica o trazado manual. PDF.js y sus recursos se sirven localmente.
 
 ## Desarrollo
 

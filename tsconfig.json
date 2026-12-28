@@ -16,7 +16,7 @@
     "noUnusedLocals": false,
     "noUnusedParameters": false,
     "resolveJsonModule": true,
-    "types": [
+    "types": ["node",
       "vite/client"
     ]
   },

@@ -487,7 +487,7 @@ let appMode: "overlay" | "img" = "overlay";
 setStpGetter(() => (S.profile ? { name: S.profileName, inner: S.profile.inner.map((p) => ({ z: mapZ(p.z), r: p.r })) } : null));
 function modeTabs(): string {
   return '<div class="modetabs" role="tablist"><button class="btn small ' + (appMode === "overlay" ? "on" : "") + '" id="modeOverlay" role="tab">Overlay .STP + .NCD</button>' +
-    '<button class="btn small ' + (appMode === "img" ? "on" : "") + '" id="modeImg" role="tab">✏️ Plano (Imagen) → DXF 1:1</button></div>';
+    '<button class="btn small ' + (appMode === "img" ? "on" : "") + '" id="modeImg" role="tab">✏️ Plano (PDF / Imagen) → DXF 1:1</button></div>';
 }
 function bindModeTabs() {
   const a = document.getElementById("modeOverlay"); if (a) a.onclick = () => { if (appMode !== "overlay") { appMode = "overlay"; renderAll(); } };
@@ -502,7 +502,7 @@ function renderAll() {
     app.innerHTML = `
   <header class="top">
     <h1>Variforma Overlay CAD</h1>
-    <span class="sub">Plano (imagen) → DXF 1:1 · todo local en tu navegador</span>
+    <span class="sub">Plano (PDF / Imagen) → DXF 1:1 · todo local en tu navegador</span>
     <span class="spacer"></span>
     ${modeTabs()}
   </header>`;
