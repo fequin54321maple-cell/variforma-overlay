@@ -8,6 +8,8 @@ import { buildStationRows, flangeODs, type StationRow } from "./core/stations";
 import { buildDxf, type DxfLayerPoly } from "./core/export";
 import { saveFile } from "./core/saveFile";
 import { demoProfile, demoNc, demoSpec } from "./core/demo";
+import { parseDxf } from "./core/dxf";
+import { dxfRawInfo, isBelowAxis, profileFromDxf, type DxfRaw } from "./core/dxfProfile";
 import { renderImgMode, setStpGetter, imgModeResize, imgModeDebug } from "./imgMode";
 
 const LS_KEY = "variforma-overlay-v1";
@@ -44,6 +46,15 @@ const S = {
   dzFine: 0,
   flip: false,
   alignInfo: "",
+  // DXF cargado como perfil (además de STP)
+  dxfText: null as string | null,
+  dxfRaw: null as DxfRaw | null,
+  profileKind: "stp" as "stp" | "dxf" | "demo",
+  baseProfile: null as StepProfile | null,
+  yMode: "diameter" as "diameter" | "radius",
+  dr: 0,
+  role: "rin" as "rin" | "mandril",
+  acStatus: "",
   photo: null as PhotoState | null,
   messages: [] as { kind: "err" | "info"; text: string }[],
   // resultados
@@ -58,6 +69,7 @@ const S = {
 
 const dzTotal = () => S.dzAuto + S.dzFine;
 const mapZ = (z: number) => (S.flip ? -z : z) + dzTotal();
+const mapR = (r: number) => r; // dr ya va incluido en S.profile (copia desplazada de S.baseProfile)
 const toolOf = (t: string) => prefs.tools[t] || defaultTool(t);
 
 // ---------------- cálculo ----------------
@@ -77,6 +89,256 @@ function activeField(): DiskField | null {
   if (!S.passes.length) return null;
   const disks = rollerDisks(S.passes, toolTable(), (p) => S.passOn[p.id] !== false);
   return disks.length ? new DiskField(disks) : null;
+}
+
+// ---------------- Acomodo rápido (perfil ↔ trayectoria NC) ----------------
+const r2 = (v: number) => Math.round(v * 100) / 100;
+const sg = (v: number) => (v >= 0 ? "+" : "") + v.toFixed(2);
+
+/** Reconstruye S.profile desde la base aplicando dr (desplazamiento radial). */
+function rebuildProfile() {
+  if (!S.baseProfile) return;
+  const sh = (p: P2) => ({ z: p.z, r: Math.max(0, p.r + S.dr) });
+  const b = S.baseProfile;
+  S.profile = S.dr === 0 ? b : { ...b, loop: b.loop.map(sh), inner: b.inner.map(sh), outer: b.outer.map(sh) };
+}
+
+function setProfileBase(p: StepProfile, kind: "stp" | "dxf" | "demo") {
+  S.baseProfile = p; S.profileKind = kind; S.dr = 0;
+  rebuildProfile();
+}
+
+/** Ø máximo de los centros de nariz del NC (referencia para detectar radio/diámetro). */
+function ncDiaMax(): number {
+  let d = 0;
+  for (const p of S.passes) for (const c of p.centers) d = Math.max(d, 2 * Math.abs(c.r));
+  return d;
+}
+
+interface OvDiag { issues: string[]; below: boolean; radius: boolean | null; flipWant: boolean | null }
+function diagnoseOverlay(): OvDiag {
+  const out: OvDiag = { issues: [], below: false, radius: null, flipWant: null };
+  if (!S.profile) return out;
+  if (S.profileKind === "dxf" && S.dxfRaw) {
+    out.below = isBelowAxis(S.dxfRaw);
+    const ref = ncDiaMax();
+    const maxAbs = out.below ? Math.abs(S.dxfRaw.yMin) : Math.max(0, S.dxfRaw.yMax);
+    if (ref > 50 && maxAbs > 5) {
+      const errDia = Math.abs(maxAbs - ref) / ref, errRad = Math.abs(2 * maxAbs - ref) / ref;
+      out.radius = errRad < errDia * 0.65;
+    }
+    // Debajo del eje: el DXF se sube solo con |Y|, no requiere corrección.
+    if (out.radius !== null && out.radius !== (S.yMode === "radius")) out.issues.push(out.radius ? "Y en radio (se ve a media altura)" : "Y en diámetro");
+  }
+  const field = activeField();
+  if (field && S.sim && S.role !== "mandril" && S.profileKind === "dxf") {
+    const f = fitOuterToContact();
+    if (f.ok) {
+      out.flipWant = f.flip;
+      if (f.flip !== S.flip) out.issues.push("volteado en Z");
+      else if (Math.abs(f.dz - dzTotal()) > 3) out.issues.push("lejos de la trayectoria en Z (" + sg(f.dz - dzTotal()) + " mm)");
+    }
+  } else if (field && S.sim && S.role !== "mandril") {
+    const al = autoAlignZ(S.profile.outer, field, { both: true });
+    if (Number.isFinite(al.dz)) {
+      out.flipWant = al.flip;
+      if (al.flip !== S.flip) out.issues.push("volteado en Z");
+      else if (Math.abs(al.dz - dzTotal()) > 3) out.issues.push("lejos de la trayectoria en Z (" + sg(al.dz - dzTotal()) + " mm)");
+    }
+  } else if (S.sim && S.role === "mandril") {
+    const f = fitMandrelOverlay();
+    if (f.ok) {
+      out.flipWant = f.flip;
+      if (f.flip !== S.flip) out.issues.push("volteado en Z");
+      else if (Math.abs(f.dz - dzTotal()) > 3) out.issues.push("lejos de la trayectoria en Z (" + sg(f.dz - dzTotal()) + " mm)");
+    }
+  }
+  return out;
+}
+
+/** Envolvente de contacto del rodillo: por mm de Z, el radio más bajo del borde del disco (centro − nariz). */
+function contactBins(): Map<number, number> {
+  const bins = new Map<number, number>();
+  for (const p of S.passes) {
+    if (S.passOn[p.id] === false) continue;
+    const R = toolOf(p.tool).nose;
+    const cs = p.centers;
+    for (let i = 0; i < cs.length; i++) {
+      const a = cs[i], b = cs[Math.min(cs.length - 1, i + 1)];
+      const steps = Math.max(1, Math.ceil(Math.abs(b.z - a.z)));
+      for (let k = 0; k <= steps; k++) {
+        const t = k / steps, z = a.z + (b.z - a.z) * t, r = a.r + (b.r - a.r) * t - R;
+        const kk = Math.round(z), prev = bins.get(kk);
+        if (prev === undefined || r < prev) bins.set(kk, r);
+      }
+    }
+  }
+  return bins;
+}
+
+/** Acomoda un perfil de MANDRIL bajo la trayectoria: pared uniforme y sin penetrar. */
+function fitMandrelOverlay(): { ok: boolean; dz: number; flip: boolean; meanW: number; minW: number } {
+  const bins = contactBins();
+  const keys = [...bins.keys()].sort((a, b) => a - b);
+  if (!S.profile || keys.length < 10) return { ok: false, dz: 0, flip: false, meanW: 0, minW: 0 };
+  const prof = S.profile.loop;
+  let best: { dz: number; flip: boolean; score: number; meanW: number; minW: number } | null = null;
+  for (const flip of [false, true]) {
+    const pts = prof.map((p) => ({ z: flip ? -p.z : p.z, r: p.r })).sort((a, b) => a.z - b.z);
+    const env = new Map<number, number>();
+    for (let i = 1; i < pts.length; i++) {
+      const a = pts[i - 1], b = pts[i];
+      const lo = Math.min(a.z, b.z), hi = Math.max(a.z, b.z);
+      for (let k = Math.ceil(lo); k <= Math.floor(hi); k++) {
+        const t = hi - lo < 1e-9 ? 0 : (k - a.z) / (b.z - a.z);
+        const r = a.r + t * (b.r - a.r);
+        const prev = env.get(k); if (prev === undefined || r > prev) env.set(k, r);
+      }
+    }
+    const rMax = Math.max(...pts.map((p) => p.r));
+    const mz0 = pts[0].z, mz1 = pts[pts.length - 1].z;
+    const ev = (dz: number) => {
+      const w: number[] = [];
+      for (const k of keys) {
+        const rm = env.get(Math.round(k - dz));
+        if (rm === undefined || rm < rMax * 0.35) continue;
+        w.push(bins.get(k)! - rm);
+      }
+      if (w.length < Math.max(15, keys.length * 0.42)) return null;
+      const mean = w.reduce((a, b) => a + b, 0) / w.length;
+      const std = Math.sqrt(w.reduce((a, b) => a + (b - mean) ** 2, 0) / w.length);
+      const minW = Math.min(...w);
+      const pen = (minW < 1 ? (1 - minW) * 25 : 0) + (mean < 2 ? (2 - mean) * 5 : 0) + (mean > 14 ? (mean - 14) * 2 : 0);
+      return { score: std + pen, meanW: mean, minW };
+    };
+    let lDz = 0, lScore = Infinity;
+    for (let dz = Math.floor(keys[0] - mz1) - 2; dz <= Math.ceil(keys[keys.length - 1] - mz0) + 2; dz += 2) { const r = ev(dz); if (r && r.score < lScore) { lScore = r.score; lDz = dz; } }
+    if (!Number.isFinite(lScore)) continue;
+    for (let dz = lDz - 3; dz <= lDz + 3 + 1e-9; dz += 0.25) { const r = ev(dz); if (r && (!best || r.score < best.score - 1e-9)) best = { dz: r2(dz), flip, ...r }; }
+  }
+  return best ? { ok: true, dz: best.dz, flip: best.flip, meanW: best.meanW, minW: best.minW } : { ok: false, dz: 0, flip: false, meanW: 0, minW: 0 };
+}
+
+
+/** DXF de rin/casting: elige ΔZ y sentido de Z para que la cara exterior siga la envolvente de contacto del rodillo. */
+function fitOuterToContact(): { ok: boolean; dz: number; flip: boolean } {
+  const bins = contactBins();
+  const keys = [...bins.keys()].sort((a, b) => a - b);
+  if (!S.profile || keys.length < 10) return { ok: false, dz: 0, flip: false };
+  const outer = S.profile.outer.length >= 2 ? S.profile.outer : S.profile.loop;
+  let best: { dz: number; flip: boolean; score: number } | null = null;
+  for (const flip of [false, true]) {
+    const pts = outer.map((p) => ({ z: flip ? -p.z : p.z, r: p.r }));
+    const env = new Map<number, number>();
+    for (let i = 1; i < pts.length; i++) {
+      const a = pts[i - 1], b = pts[i];
+      const lo = Math.min(a.z, b.z), hi = Math.max(a.z, b.z);
+      for (let k = Math.ceil(lo); k <= Math.floor(hi); k++) {
+        const t = Math.abs(b.z - a.z) < 1e-9 ? 0 : (k - a.z) / (b.z - a.z);
+        const r = a.r + t * (b.r - a.r);
+        const prev = env.get(k); if (prev === undefined || r > prev) env.set(k, r);
+      }
+    }
+    const rMax = Math.max(...pts.map((p) => p.r));
+    const zs = pts.map((p) => p.z);
+    const ev = (dz: number) => {
+      const w: number[] = [];
+      for (const k of keys) {
+        const ro = env.get(Math.round(k - dz));
+        if (ro === undefined || ro < rMax * 0.6) continue;
+        w.push(bins.get(k)! - ro);
+      }
+      if (w.length < Math.max(8, keys.length * 0.35)) return null;
+      const mean = w.reduce((x, y) => x + y, 0) / w.length;
+      const std = Math.sqrt(w.reduce((x, y) => x + (y - mean) ** 2, 0) / w.length);
+      const meanAbs = w.reduce((x, y) => x + Math.abs(y), 0) / w.length;
+      return { score: std + 0.35 * meanAbs, n: w.length };
+    };
+    let lDz = 0, lScore = Infinity;
+    for (let dz = Math.floor(keys[0] - Math.max(...zs)) - 2; dz <= Math.ceil(keys[keys.length - 1] - Math.min(...zs)) + 2; dz += 2) {
+      const r = ev(dz); if (r && r.score < lScore) { lScore = r.score; lDz = dz; }
+    }
+    if (!Number.isFinite(lScore)) continue;
+    for (let dz = lDz - 3; dz <= lDz + 3 + 1e-9; dz += 0.25) {
+      const r = ev(dz); if (r && (!best || r.score < best.score - 1e-9)) best = { dz: r2(dz), flip, score: r.score };
+    }
+  }
+  return best ? { ok: true, dz: best.dz, flip: best.flip } : { ok: false, dz: 0, flip: false };
+}
+
+function acomodarOverlay() {
+  if (!S.profile) { S.acStatus = "Carga un perfil STP o DXF primero."; renderAll(); return; }
+  if (!S.sim) { S.acStatus = "Carga un programa NC primero."; renderAll(); return; }
+  const notes: string[] = [];
+  if (S.profileKind === "dxf" && S.dxfText) {
+    const d = diagnoseOverlay();
+    if (d.below) notes.push("perfil subido arriba del eje");
+    if (d.radius !== null) { S.yMode = d.radius ? "radius" : "diameter"; if (d.radius) notes.push("Y leído como radio"); }
+    try { S.baseProfile = profileFromDxf(S.dxfText, S.yMode, 0); } catch { /* conserva */ }
+    S.dr = 0; rebuildProfile();
+  }
+  if (S.role === "mandril") {
+    const f = fitMandrelOverlay();
+    if (f.ok) {
+      S.flip = f.flip; S.dzAuto = f.dz; S.dzFine = 0;
+      S.acStatus = "Mandril ΔZ " + sg(f.dz) + " mm (pared ~" + f.meanW.toFixed(1) + " mm, mín " + f.minW.toFixed(1) + " mm)" + (f.flip ? " · Z volteada" : "") + (notes.length ? " · " + notes.join(", ") : "");
+    } else S.acStatus = "No hay suficiente traslape entre el mandril y la trayectoria.";
+  } else if (S.profileKind === "dxf") {
+    const f = fitOuterToContact();
+    if (f.ok) {
+      S.flip = f.flip; S.dzAuto = f.dz; S.dzFine = 0;
+      S.alignInfo = "Auto-alineado: ΔZ " + f.dz.toFixed(2) + " mm" + (f.flip ? " (Z invertida)" : "");
+      S.acStatus = "Perfil (rin/casting) ΔZ " + sg(f.dz) + " mm" + (f.flip ? " · Z invertida" : "") + (notes.length ? " · " + notes.join(", ") : "");
+    } else {
+      autoAlign();
+      S.acStatus = "Perfil (rin/casting) " + S.alignInfo.replace(/^Auto-alineado: /, "") + (notes.length ? " · " + notes.join(", ") : "");
+    }
+  } else {
+    autoAlign();
+    S.acStatus = "Perfil (rin/casting) " + S.alignInfo.replace(/^Auto-alineado: /, "") + (notes.length ? " · " + notes.join(", ") : "");
+  }
+  recompute(false); view.fitted = false; renderAll();
+}
+
+function nudgeOverlay(dz: number, dr: number) {
+  S.dzFine = r2(S.dzFine + dz);
+  if (dr) { S.dr = r2(S.dr + dr); rebuildProfile(); }
+  recompute(false); renderAll(); updateOvHud();
+}
+
+let ovMode: null | { kind: "drag" | "two"; step: 1 | 2; p1: { z: number; r: number } | null; lockX: boolean; includeX: boolean } = null;
+let ovHud: HTMLElement | null = null;
+function updateOvHud() {
+  if (!ovHud || !ovMode) return;
+  const t = ovHud.querySelector(".ac-hud-title"); if (!t) return;
+  const pos = "ΔZ " + sg(dzTotal()) + " · ΔR " + sg(S.dr);
+  t.textContent = ovMode.kind === "drag" ? "✋ Arrastra el perfil: " + pos : ovMode.step === 1 ? "📍 Paso 1/2: toca un punto de referencia en el perfil" : "📍 Paso 2/2: ahora toca dónde debe quedar en la trayectoria";
+}
+function stopOvMode() {
+  ovMode = null; canvas.classList.remove("ac-drag", "ac-tap");
+  if (ovHud) ovHud.hidden = true;
+  for (const id of ["btnAcDrag", "btnAcTwo"]) { const b = document.getElementById(id); if (b) { b.classList.remove("on"); b.setAttribute("aria-pressed", "false"); } }
+}
+function startOvMode(kind: "drag" | "two") {
+  if (ovMode && ovMode.kind === kind) { stopOvMode(); return; }
+  stopOvMode();
+  ovMode = { kind, step: 1, p1: null, lockX: false, includeX: false };
+  canvas.classList.add(kind === "drag" ? "ac-drag" : "ac-tap");
+  const b = document.getElementById(kind === "drag" ? "btnAcDrag" : "btnAcTwo"); if (b) { b.classList.add("on"); b.setAttribute("aria-pressed", "true"); }
+  if (!ovHud || !ovHud.isConnected) {
+    ovHud = document.createElement("div"); ovHud.className = "ac-hud"; ovHud.id = "acHud";
+    (canvas.parentElement || document.body).appendChild(ovHud);
+  }
+  ovHud.innerHTML = '<div class="ac-hud-title"></div><div class="ac-hud-btns">' +
+    (kind === "drag" ? '<label class="chk"><input type="checkbox" id="acHudLockX" /> Solo Z (bloquear X)</label>' : '<label class="chk"><input type="checkbox" id="acHudIncX" /> También mover X</label>') +
+    '<button type="button" class="btn small" id="acHudFlipZ">↔ Invertir Z</button>' +
+    '<button type="button" class="btn small" id="acHudDone">' + (kind === "drag" ? "✓ Listo" : "Cancelar") + "</button></div>";
+  ovHud.hidden = false;
+  const lock = ovHud.querySelector<HTMLInputElement>("#acHudLockX"); if (lock) lock.onchange = () => { if (ovMode) ovMode.lockX = lock.checked; };
+  const inc = ovHud.querySelector<HTMLInputElement>("#acHudIncX"); if (inc) inc.onchange = () => { if (ovMode) ovMode.includeX = inc.checked; };
+  ovHud.querySelector<HTMLButtonElement>("#acHudFlipZ")!.onclick = () => { S.flip = !S.flip; recompute(false); renderAll(); updateOvHud(); };
+  ovHud.querySelector<HTMLButtonElement>("#acHudDone")!.onclick = () => stopOvMode();
+  updateOvHud();
 }
 
 function autoAlign() {
@@ -155,7 +417,7 @@ const invY = (y: number) => (view.oy - y) / view.scale;
 function dataBounds() {
   let zMin = Infinity, zMax = -Infinity, rMin = Infinity, rMax = -Infinity;
   const add = (p: P2) => { zMin = Math.min(zMin, p.z); zMax = Math.max(zMax, p.z); rMin = Math.min(rMin, p.r); rMax = Math.max(rMax, p.r); };
-  if (S.profile) for (const p of S.profile.loop) add({ z: mapZ(p.z), r: p.r });
+  if (S.profile) for (const p of S.profile.loop) add({ z: mapZ(p.z), r: mapR(p.r) });
   for (const p of S.passes) if (S.passOn[p.id] !== false) for (const c of p.centers) { const R = toolOf(p.tool).nose; add({ z: c.z, r: c.r + R }); add({ z: c.z, r: c.r - R }); }
   if (!Number.isFinite(zMin)) return { zMin: -50, zMax: 250, rMin: 150, rMax: 280 };
   return { zMin, zMax, rMin, rMax };
@@ -220,7 +482,7 @@ function render(c: CanvasRenderingContext2D, W: number, H: number, o: RenderOpts
   }
   // perfil STP
   if (S.profile) {
-    const m = (p: P2) => ({ z: mapZ(p.z), r: p.r });
+    const m = (p: P2) => ({ z: mapZ(p.z), r: mapR(p.r) });
     c.beginPath();
     S.profile.loop.forEach((p0, i) => { const p = m(p0); if (i) c.lineTo(X(p.z), Y(p.r)); else c.moveTo(X(p.z), Y(p.r)); });
     c.closePath(); c.fillStyle = P.fill; c.fill();
@@ -324,9 +586,27 @@ const pointers = new Map<number, { x: number; y: number }>();
 let pinchDist = 0;
 function setupCanvas() {
   const pos = (e: PointerEvent | WheelEvent) => { const r = canvas.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
-  canvas.addEventListener("pointerdown", (e) => { canvas.setPointerCapture(e.pointerId); pointers.set(e.pointerId, pos(e)); if (pointers.size === 2) { const [a, b] = [...pointers.values()]; pinchDist = Math.hypot(a.x - b.x, a.y - b.y); } });
+  let ovDragPrev: { z: number; r: number } | null = null;
+  let ovTap: { x: number; y: number; moved: number } | null = null;
+  canvas.addEventListener("pointerdown", (e) => {
+    if (ovMode) {
+      e.preventDefault(); e.stopPropagation();
+      try { canvas.setPointerCapture(e.pointerId); } catch { /* */ }
+      if (ovMode.kind === "drag") ovDragPrev = { z: invX(pos(e).x), r: invY(pos(e).y) };
+      else ovTap = { x: e.clientX, y: e.clientY, moved: 0 };
+      return;
+    }
+    canvas.setPointerCapture(e.pointerId); pointers.set(e.pointerId, pos(e)); if (pointers.size === 2) { const [a, b] = [...pointers.values()]; pinchDist = Math.hypot(a.x - b.x, a.y - b.y); } });
   canvas.addEventListener("pointermove", (e) => {
     const p = pos(e);
+    if (ovMode) {
+      if (ovMode.kind === "drag" && ovDragPrev) {
+        const w = { z: invX(p.x), r: invY(p.y) };
+        nudgeOverlay(w.z - ovDragPrev.z, ovMode.lockX ? 0 : w.r - ovDragPrev.r);
+        ovDragPrev = w;
+      } else if (ovMode.kind === "two" && ovTap) ovTap.moved = Math.max(ovTap.moved, Math.hypot(e.clientX - ovTap.x, e.clientY - ovTap.y));
+      return;
+    }
     if (pointers.has(e.pointerId)) {
       const prev = pointers.get(e.pointerId)!;
       if (pointers.size === 1) {
@@ -344,7 +624,21 @@ function setupCanvas() {
     S.cursor = { z: invX(p.x), r: invY(p.y) };
     draw(); updateReadout();
   });
-  const end = (e: PointerEvent) => { pointers.delete(e.pointerId); pinchDist = 0; };
+  const end = (e: PointerEvent) => {
+    pointers.delete(e.pointerId); pinchDist = 0;
+    if (ovMode && ovMode.kind === "drag") ovDragPrev = null;
+    if (ovMode && ovMode.kind === "two" && ovTap && ovTap.moved < 8) {
+      const rect = canvas.getBoundingClientRect();
+      const w = { z: invX(ovTap.x - rect.left), r: invY(ovTap.y - rect.top) };
+      if (ovMode.step === 1) { ovMode.p1 = w; ovMode.step = 2; }
+      else if (ovMode.p1) {
+        nudgeOverlay(w.z - ovMode.p1.z, ovMode.includeX ? w.r - ovMode.p1.r : 0);
+        ovMode.step = 1; ovMode.p1 = null;
+      }
+      updateOvHud();
+    }
+    ovTap = null;
+  };
   canvas.addEventListener("pointerup", end); canvas.addEventListener("pointercancel", end);
   canvas.addEventListener("pointerleave", () => { S.cursor = null; draw(); updateReadout(); });
   canvas.addEventListener("wheel", (e) => { e.preventDefault(); const p = pos(e); zoomAt(p.x, p.y, Math.exp(-e.deltaY * 0.0015)); draw(); }, { passive: false });
@@ -362,13 +656,31 @@ async function loadStep(file: File) {
   try {
     const t0 = performance.now();
     const prof = extractStepProfile(await file.text());
-    S.profile = prof; S.profileName = file.name;
+    setProfileBase(prof, "stp"); S.dxfText = null; S.dxfRaw = null; S.role = "rin"; S.acStatus = ""; S.profileName = file.name;
     S.messages = prof.warnings.map((w) => ({ kind: "info" as const, text: w }));
     S.messages.push({ kind: "info", text: "STP leído en " + (performance.now() - t0).toFixed(0) + " ms · Ø máx " + prof.stats.odMax.toFixed(2) });
     if (S.sim) autoAlign();
     recompute(); view.fitted = false; renderAll();
   } catch (e) { S.messages = [{ kind: "err", text: "No se pudo leer el STP: " + (e as Error).message }]; renderAll(); }
 }
+async function loadDxfProfile(file: File) {
+  try {
+    const text = await file.text();
+    parseDxf(text);
+    S.dxfText = text; S.dxfRaw = dxfRawInfo(text);
+    S.yMode = "diameter";
+    const prof = profileFromDxf(text, S.yMode, 0);
+    setProfileBase(prof, "dxf");
+    S.profileName = file.name;
+    S.role = /mandril|mandrel/i.test(file.name) ? "mandril" : "rin";
+    S.acStatus = "";
+    S.messages = prof.warnings.map((w) => ({ kind: "info" as const, text: w }));
+    S.messages.push({ kind: "info", text: "DXF leído · Ø máx " + prof.stats.odMax.toFixed(2) + " · tratado como " + (S.role === "mandril" ? "mandril" : "rin / casting") + " (puedes cambiarlo en Acomodo rápido)." });
+    if (S.sim) acomodarOverlay();
+    recompute(); view.fitted = false; renderAll();
+  } catch (e) { S.messages = [{ kind: "err", text: "No se pudo leer el DXF: " + (e as Error).message }]; renderAll(); }
+}
+
 async function loadNc(file: File) {
   try {
     const sim = simulateNc(await file.text());
@@ -378,7 +690,7 @@ async function loadNc(file: File) {
     savePrefs();
     recomputePasses();
     S.messages = sim.notes.filter((n) => !/G30 sin G50/.test(n)).map((n) => ({ kind: "info" as const, text: n }));
-    if (S.profile) autoAlign();
+    if (S.profile && S.profileKind === "dxf") acomodarOverlay(); else if (S.profile) autoAlign();
     recompute(); view.fitted = false; renderAll();
   } catch (e) { S.messages = [{ kind: "err", text: "No se pudo leer el NC: " + (e as Error).message }]; renderAll(); }
 }
@@ -405,6 +717,7 @@ function handleFiles(files: FileList | File[]) {
   for (const f of files) {
     const n = f.name.toLowerCase();
     if (/\.(stp|step)$/.test(n)) loadStep(f);
+    else if (/\.dxf$/i.test(n)) loadDxfProfile(f);
     else if (/\.(ncd|nc|txt|cnc|tap)$/.test(n)) loadNc(f);
     else if (/\.(xls|xlsx|xlsm)$/.test(n)) loadXls(f);
     else if (f.type.startsWith("image/")) loadPhoto(f);
@@ -413,7 +726,7 @@ function handleFiles(files: FileList | File[]) {
 }
 
 function loadDemo() {
-  S.profile = demoProfile(); S.profileName = "Demo genérica (perfil inventado)";
+  setProfileBase(demoProfile(), "demo"); S.dxfText = null; S.dxfRaw = null; S.role = "rin"; S.profileName = "Demo genérica (perfil inventado)";
   S.sim = simulateNc(demoNc()); S.ncName = "Demo genérica (NC inventado)"; S.passOn = {};
   for (const t of S.sim.tools) if (!prefs.tools[t]) prefs.tools[t] = { ...defaultTool(t) };
   S.spec = demoSpec(); S.specName = "Demo genérica";
@@ -497,7 +810,42 @@ const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&l
 const fmt = (v: number | null | undefined, d = 2) => (v == null || !Number.isFinite(v) ? "—" : v.toFixed(d));
 const statusTxt = (s: StationRow["status"]) => ({ ok: "OK", warn: "Alerta", bad: "Revisar", na: "—" }[s]);
 
+
+function acomodoPanelHtml(): string {
+  const d = diagnoseOverlay();
+  const alert = d.issues.length ? '<div class="ac-alert" id="acAlert">⚠ Detectado: ' + esc(d.issues.join(", ")) + '. <button class="btn small" id="btnAcFix">✨ Corregir y acomodar</button></div>' : "";
+  return '<section class="panel acomodo" id="secAcomodo">' +
+    '<h2>Acomodo rápido (perfil ↔ trayectoria)</h2>' +
+    '<p class="small muted">Overlay tiene un solo perfil (STP o DXF) frente al programa NC; no hay una capa de mandril separada. Estos controles mueven ese perfil. El programa NC nunca se modifica.</p>' +
+    alert +
+    '<label class="chk">El perfil cargado es <select id="acRole" class="sel"><option value="rin" ' + (S.role === "rin" ? "selected" : "") + '>Rin / casting (lado rodillo)</option><option value="mandril" ' + (S.role === "mandril" ? "selected" : "") + '>Mandril (va debajo de la trayectoria)</option></select></label>' +
+    (S.profileKind === "dxf" ? '<label class="chk">DXF Y <select id="acYMode" class="sel"><option value="diameter" ' + (S.yMode === "diameter" ? "selected" : "") + '>Diámetro</option><option value="radius" ' + (S.yMode === "radius" ? "selected" : "") + '>Radio</option></select></label>' : "") +
+    '<div class="row" style="margin-top:8px;flex-wrap:wrap;gap:6px">' +
+      '<button class="btn primary" id="btnAcAuto">✨ Acomodar automático</button>' +
+      '<button class="btn" id="btnAcDrag" aria-pressed="false">✋ Mover con el dedo</button>' +
+      '<button class="btn" id="btnAcTwo" aria-pressed="false">📍 Tocar pieza → trayectoria</button>' +
+    '</div>' +
+    '<div class="row" style="margin-top:6px;flex-wrap:wrap;gap:4px">' +
+      '<span class="small">Z</span>' +
+      '<button class="btn small" data-acdz="-1">−1</button><button class="btn small" data-acdz="-0.1">−0.1</button><button class="btn small" data-acdz="0.1">+0.1</button><button class="btn small" data-acdz="1">+1</button>' +
+      '<span class="small">X (radio)</span>' +
+      '<button class="btn small" data-acdr="-1">−1</button><button class="btn small" data-acdr="-0.1">−0.1</button><button class="btn small" data-acdr="0.1">+0.1</button><button class="btn small" data-acdr="1">+1</button>' +
+    '</div>' +
+    '<div class="small" id="stAcomodo" style="margin-top:6px">' + esc(S.acStatus || ("ΔZ " + sg(dzTotal()) + " mm · ΔR " + sg(S.dr) + " mm" + (S.flip ? " · Z invertida" : ""))) + '</div>' +
+    '<details class="ac-guide"><summary>❓ ¿Dónde va Z0 / X0?</summary><div class="small">' +
+      '<p><b>X0</b> es la línea de centro (eje del rin). El perfil debe quedar <b>arriba</b> del eje; si el DXF viene debajo, Overlay lo sube.</p>' +
+      '<p><b>Z0</b> es el origen axial del programa NC. El perfil se corre en Z hasta coincidir con la trayectoria del rodillo.</p>' +
+      '<p>En el DXF, X = Z y Y = Ø (diámetro). Si Y está en radio, el perfil se ve a media altura: usa «✨ Corregir y acomodar».</p>' +
+      '<p>+Z va hacia la derecha en esta vista.</p>' +
+    '</div></details>' +
+  '</section>';
+}
+
 function renderAll() {
+  renderAllInner();
+  restoreOvHud();
+}
+function renderAllInner() {
   if (appMode === "img") {
     app.innerHTML = `
   <header class="top">
@@ -524,7 +872,7 @@ function renderAll() {
       <section class="panel" id="files">
         <h2>1 · Archivos</h2>
         <div class="grid2">
-          <label class="file ${S.profile ? "loaded" : ""}"><span class="t">📐 Perfil .stp / .step</span><span class="n">${esc(S.profileName || "Toca o arrastra aquí")}</span><input type="file" id="fStep" accept=".stp,.step,.STP,.STEP" /></label>
+          <label class="file ${S.profile ? "loaded" : ""}"><span class="t">📐 Perfil .stp / .step / .dxf</span><span class="n">${esc(S.profileName || "Toca o arrastra aquí")}</span><input type="file" id="fStep" accept=".stp,.step,.STP,.STEP,.dxf,.DXF" /></label>
           <label class="file ${S.sim ? "loaded" : ""}"><span class="t">⚙ Programa .ncd / .nc</span><span class="n">${esc(S.ncName || "Toca o arrastra aquí")}</span><input type="file" id="fNc" accept=".ncd,.nc,.txt,.NCD,.NC,.TXT" /></label>
           <label class="file ${S.specName ? "loaded" : ""}"><span class="t">📊 Hoja .xls / .xlsx</span><span class="n">${esc(S.specName || "Opcional: cotas ①–⑪")}</span><input type="file" id="fXls" accept=".xls,.xlsx,.xlsm" /></label>
           <label class="file ${S.photo ? "loaded" : ""}"><span class="t">🖼 Foto plantilla</span><span class="n">${S.photo ? "Cargada" : "Opcional"}</span><input type="file" id="fImg" accept="image/*" /></label>
@@ -532,6 +880,7 @@ function renderAll() {
         <div id="msgs">${S.messages.map((m) => `<div class="msg ${m.kind}" style="margin-top:8px">${esc(m.text)}</div>`).join("")}</div>
       </section>
 
+      ${acomodoPanelHtml()}
       <section class="panel">
         <h2>2 · Alineación Z (STP ↔ NC)</h2>
         <div class="row">
@@ -636,6 +985,7 @@ function bindUI() {
   ($("fXls") as HTMLInputElement).onchange = (e) => handleFiles((e.target as HTMLInputElement).files || []);
   ($("fImg") as HTMLInputElement).onchange = (e) => handleFiles((e.target as HTMLInputElement).files || []);
   $("autoAlign").onclick = () => { autoAlign(); recompute(false); renderAll(); };
+  bindAcomodoOverlay();
   ($("flip") as HTMLInputElement).onchange = (e) => { S.flip = (e.target as HTMLInputElement).checked; recompute(false); view.fitted = false; renderAll(); };
   ($("dzAuto") as HTMLInputElement).onchange = (e) => { S.dzAuto = parseFloat((e.target as HTMLInputElement).value) || 0; recompute(false); renderAll(); };
   ($("dzFine") as HTMLInputElement).onchange = (e) => { S.dzFine = parseFloat((e.target as HTMLInputElement).value) || 0; recompute(false); renderAll(); };
@@ -689,3 +1039,31 @@ renderAll();
   img: imgModeDebug,
   mode: () => appMode,
 };
+
+function bindAcomodoOverlay() {
+  const on = (id: string, fn: () => void) => { const b = document.getElementById(id); if (b) (b as HTMLButtonElement).onclick = fn; };
+  on("btnAcAuto", () => acomodarOverlay());
+  on("btnAcFix", () => acomodarOverlay());
+  on("btnAcDrag", () => startOvMode("drag"));
+  on("btnAcTwo", () => startOvMode("two"));
+  const role = document.getElementById("acRole") as HTMLSelectElement | null;
+  if (role) role.onchange = () => { S.role = role.value === "mandril" ? "mandril" : "rin"; renderAll(); };
+  const ym = document.getElementById("acYMode") as HTMLSelectElement | null;
+  if (ym) ym.onchange = () => {
+    S.yMode = ym.value === "radius" ? "radius" : "diameter";
+    if (S.dxfText) { try { S.baseProfile = profileFromDxf(S.dxfText, S.yMode, 0); rebuildProfile(); } catch { /* */ } }
+    recompute(false); view.fitted = false; renderAll();
+  };
+  document.querySelectorAll<HTMLButtonElement>("[data-acdz]").forEach((b) => b.onclick = () => nudgeOverlay(parseFloat(b.dataset.acdz!), 0));
+  document.querySelectorAll<HTMLButtonElement>("[data-acdr]").forEach((b) => b.onclick = () => nudgeOverlay(0, parseFloat(b.dataset.acdr!)));
+}
+
+function restoreOvHud() {
+  if (!ovMode || !ovHud || !canvas || !canvas.isConnected) return;
+  if (!ovHud.isConnected) (canvas.parentElement || document.body).appendChild(ovHud);
+  ovHud.hidden = false;
+  canvas.classList.add(ovMode.kind === "drag" ? "ac-drag" : "ac-tap");
+  const b = document.getElementById(ovMode.kind === "drag" ? "btnAcDrag" : "btnAcTwo");
+  if (b) { b.classList.add("on"); b.setAttribute("aria-pressed", "true"); }
+  updateOvHud();
+}

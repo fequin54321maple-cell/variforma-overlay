@@ -27,6 +27,7 @@ const M = {
   gray: null as Gray | null,
   scalePts: [] as IP[],
   knownMm: "",
+  halfDia: false,
   origin: null as IP | null,
   rot: 0, flipZ: false, flipR: false,
   piece: "mandril" as "mandril" | "preforma",
@@ -71,7 +72,9 @@ const copy = (p: IP): IP => ({ x: p.x, y: p.y });
 function knownMmNum(): number { return parseFloat(M.knownMm.replace(",", ".")); }
 function pxPerMm(): number | null {
   if (M.scalePts.length < 2) return null;
-  const k = pxPerMmFrom(M.scalePts[0], M.scalePts[1], knownMmNum());
+  // Media sección: la cota va del centro al borde, pero su valor es un diámetro → el tramo mide Ø/2.
+  const mm = M.halfDia ? knownMmNum() / 2 : knownMmNum();
+  const k = pxPerMmFrom(M.scalePts[0], M.scalePts[1], mm);
   return k && Number.isFinite(k) ? k : null;
 }
 function calib(): Calib | null {
@@ -90,9 +93,16 @@ function ptImg(p: TracePt): IP | null {
 }
 function setMsg(text: string, kind: "info" | "err" = "info") { M.msg = text; M.msgKind = kind; }
 
+/** true si la mayoría del contorno quedó debajo del eje (r < 0). */
+export function contourBelowAxis(): boolean {
+  let neg = 0, pos = 0;
+  for (const p of M.pts) { const q = ptZR(p); if (!q) continue; if (q.r < -0.5) neg++; else if (q.r > 0.5) pos++; }
+  return neg > pos;
+}
 export function contourZR(): ZR[] {
   const out: ZR[] = [];
-  for (const p of M.pts) { const q = ptZR(p); if (q) out.push(q); }
+  const up = contourBelowAxis() ? -1 : 1; // el perfil sale siempre arriba del eje
+  for (const p of M.pts) { const q = ptZR(p); if (q) out.push({ z: q.z, r: up * q.r }); }
   if (out.length >= 2 && M.closed === "inicio") out.push({ ...out[0] });
   if (out.length >= 2 && M.closed === "eje") {
     const a = out[0], b = out[out.length - 1];
@@ -117,7 +127,10 @@ function summary(): string {
   if (!M.pts.length) return "0 vértices · Z: — · Ø máx: —";
   if (!contourZR().length) return M.pts.length + " vértices · falta calibrar para ver mm";
   const d = dimensions();
-  return M.pts.length + " vértices · Z: " + f2(d.zMin) + " → " + f2(d.zMax) + " mm (L=" + f2(d.length) + " mm) · Ø máx: " + f2(d.diameter) + " mm";
+  let t = M.pts.length + " vértices · Z: " + f2(d.zMin) + " → " + f2(d.zMax) + " mm (L=" + f2(d.length) + " mm) · Ø máx: " + f2(d.diameter) + " mm";
+  if (contourBelowAxis()) t += " · perfil debajo del eje: se guardará arriba";
+  if (d.diameter < 80 || d.diameter > 900) t += " · ⚠ Ø improbable: revisa la cota y si es media sección";
+  return t;
 }
 
 function snapshot(): Snapshot {
@@ -855,7 +868,7 @@ function editButtons(): string {
 }
 function orientationButtons(): string {
   return '<div class="im-grid3"><button type="button" class="btn small" id="imRot">⟳ Rotar 90°</button>' +
-    '<button type="button" class="btn small ' + (M.flipZ ? "on" : "") + '" id="imFlipZ">↔ Inv Z</button>' +
+    '<button type="button" class="btn small ' + (M.flipZ ? "on" : "") + '" id="imFlipZ" title="Cambia hacia dónde va la cara del rin (+Z)">↔ Inv Z (cara del rin)</button>' +
     '<button type="button" class="btn small ' + (M.flipR ? "on" : "") + '" id="imFlipR">↕ Inv Lado</button></div>';
 }
 
@@ -891,9 +904,13 @@ function panelHtml(): string {
       toolButton("scale", "① Marcar cota " + (M.scalePts.length === 2 ? "✓" : M.scalePts.length + "/2")) +
       toolButton("origin", "② Origen Z=0, X=0 " + (M.origin ? "✓" : "")) + "</div>" +
       '<label class="im-field"><span>Valor real (mm)</span><input type="text" inputmode="decimal" autocomplete="off" id="imMm" placeholder="ej. 235" value="' + esc(M.knownMm) + '"></label>' +
+      '<label class="chk"><input type="checkbox" id="imHalfDia" ' + (M.halfDia ? "checked" : "") + '> La cota es un Ø medido del centro al borde (media sección)</label>' +
+      '<p class="small muted">Si marcas la cota desde la línea de centro hasta el borde y el plano dice Ø (diámetro), activa esta casilla: ese tramo mide la mitad del Ø.</p>' +
       '<div class="small" id="imScaleInfo">' + scaleInfo() + "</div>" +
       orientationButtons() +
       '<p class="small muted"><b class="im-green">+Z verde</b> · <b class="im-blue">+Ø azul</b> · giro ' + M.rot * 90 + '°. Arrastra un marcador para ajustar su posición con la lupa.</p>' +
+      '<div class="im-origin-help small"><b>Origen:</b> X0 va sobre la <b>línea de centro</b> (el eje del rin), en el punto donde Z = 0. La flecha azul +Ø debe apuntar hacia el perfil. El perfil sale siempre arriba del eje aunque el plano lo dibuje abajo.</div>' +
+      '<p class="small muted"><b>↔ Inv Z (cara del rin)</b> cambia hacia dónde va la cara del rin a lo largo de Z (sentido de la flecha verde +Z). <b>↕ Inv Lado</b> cambia el lado del eje donde se considera que está el perfil.</p>' +
       '<button type="button" class="btn primary im-wide" id="imNext3" ' + (calib() ? "" : "disabled") + ">Siguiente: Extraer →</button>";
   } else if (M.step === 3) {
     h += '<h2>3 · Extraer contorno</h2><div class="im-grid2">' +
@@ -980,9 +997,11 @@ function saveDxf() {
     setMsg("Calibra el plano y extrae un contorno antes de guardar.", "err"); renderAllLocal(); return;
   }
   const d = dimensions();
-  if (d.length > 1000 || d.diameter > 1000) {
+  const improbable = d.diameter < 80 || d.diameter > 900 || d.length < 10;
+  if (d.length > 1000 || d.diameter > 1000 || improbable) {
     const ok = window.confirm("Revisa la escala antes de guardar.\n\nEl perfil mide " + f2(d.length) + " mm de largo y Ø " + f2(d.diameter) +
-      " mm (supera 1000 mm).\nRevisa la cota y el origen de calibración.\n\n¿Guardar de todos modos?");
+      " mm." + (improbable && !(d.length > 1000 || d.diameter > 1000) ? "\nEse Ø o largo es improbable para un rin." : " (supera 1000 mm).") +
+      "\nRevisa la cota, si es media sección, y el origen sobre la línea de centro.\n\n¿Guardar de todos modos?");
     if (!ok) { setMsg("Guardado cancelado. Revisa la calibración."); renderAllLocal(); return; }
   }
   const name = (M.piece === "mandril" ? "mandril" : "preforma") + "_plano_1a1.dxf";
@@ -1041,6 +1060,8 @@ function bindPanel(panel: HTMLElement) {
   if (pg) pg.onchange = () => void changePage(Number(pg.value));
   on("imFull", () => applyCrop(fullRect()));
 
+  const half = $<HTMLInputElement>("imHalfDia");
+  if (half) half.onchange = () => { M.halfDia = half.checked; updateLive(); scheduleDraw(); renderAllLocal(); };
   const mm = $<HTMLInputElement>("imMm");
   if (mm) mm.oninput = () => { M.knownMm = mm.value; updateLive(); scheduleDraw(); };
   const orient = (fn: () => void) => { fn(); renderAllLocal(); };
