@@ -53,7 +53,8 @@ const S = {
   baseProfile: null as StepProfile | null,
   yMode: "diameter" as "diameter" | "radius",
   dr: 0,
-  role: "rin" as "rin" | "mandril",
+  role: "rin" as "rin" | "casting" | "mandril",
+  roleManual: false,
   acStatus: "",
   photo: null as PhotoState | null,
   messages: [] as { kind: "err" | "info"; text: string }[],
@@ -131,26 +132,26 @@ function diagnoseOverlay(): OvDiag {
     if (out.radius !== null && out.radius !== (S.yMode === "radius")) out.issues.push(out.radius ? "Y en radio (se ve a media altura)" : "Y en diámetro");
   }
   const field = activeField();
-  if (field && S.sim && S.role !== "mandril" && S.profileKind === "dxf") {
-    const f = fitOuterToContact();
-    if (f.ok) {
-      out.flipWant = f.flip;
-      if (f.flip !== S.flip) out.issues.push("volteado en Z");
-      else if (Math.abs(f.dz - dzTotal()) > 3) out.issues.push("lejos de la trayectoria en Z (" + sg(f.dz - dzTotal()) + " mm)");
-    }
-  } else if (field && S.sim && S.role !== "mandril") {
-    const al = autoAlignZ(S.profile.outer, field, { both: true });
-    if (Number.isFinite(al.dz)) {
-      out.flipWant = al.flip;
-      if (al.flip !== S.flip) out.issues.push("volteado en Z");
-      else if (Math.abs(al.dz - dzTotal()) > 3) out.issues.push("lejos de la trayectoria en Z (" + sg(al.dz - dzTotal()) + " mm)");
-    }
-  } else if (S.sim && S.role === "mandril") {
+  if (S.sim && S.role === "mandril") {
     const f = fitMandrelOverlay();
     if (f.ok) {
       out.flipWant = f.flip;
       if (f.flip !== S.flip) out.issues.push("volteado en Z");
       else if (Math.abs(f.dz - dzTotal()) > 3) out.issues.push("lejos de la trayectoria en Z (" + sg(f.dz - dzTotal()) + " mm)");
+    }
+  } else if (S.sim && S.role === "casting") {
+    const f = fitCastingOverlay();
+    if (f.ok) {
+      out.flipWant = f.flip;
+      if (f.flip !== S.flip) out.issues.push("volteado en Z");
+      else if (Math.abs(f.dz - dzTotal()) > 3) out.issues.push("lejos de la trayectoria en Z (" + sg(f.dz - dzTotal()) + " mm)");
+    }
+  } else if (field && S.sim) {
+    const al = autoAlignZ(S.profile.outer, field, { both: true });
+    if (Number.isFinite(al.dz)) {
+      out.flipWant = al.flip;
+      if (al.flip !== S.flip) out.issues.push("volteado en Z");
+      else if (Math.abs(al.dz - dzTotal()) > 3) out.issues.push("lejos de la trayectoria en Z (" + sg(al.dz - dzTotal()) + " mm)");
     }
   }
   return out;
@@ -162,18 +163,78 @@ function contactBins(): Map<number, number> {
   for (const p of S.passes) {
     if (S.passOn[p.id] === false) continue;
     const R = toolOf(p.tool).nose;
-    const cs = p.centers;
-    for (let i = 0; i < cs.length; i++) {
-      const a = cs[i], b = cs[Math.min(cs.length - 1, i + 1)];
-      const steps = Math.max(1, Math.ceil(Math.abs(b.z - a.z)));
-      for (let k = 0; k <= steps; k++) {
-        const t = k / steps, z = a.z + (b.z - a.z) * t, r = a.r + (b.r - a.r) * t - R;
-        const kk = Math.round(z), prev = bins.get(kk);
-        if (prev === undefined || r < prev) bins.set(kk, r);
+    for (const m of p.moves) {
+      if (m.pts.length < 2) continue;
+      // Omitir entradas/salidas verticales puras sin avance en Z
+      if (Math.abs(m.pts[m.pts.length - 1].z - m.pts[0].z) < 0.5) continue;
+      for (let i = 0; i < m.pts.length - 1; i++) {
+        const a = m.pts[i], b = m.pts[i + 1];
+        const steps = Math.max(1, Math.ceil(Math.abs(b.z - a.z)));
+        for (let k = 0; k <= steps; k++) {
+          const t = k / steps, z = a.z + (b.z - a.z) * t, r = a.r + (b.r - a.r) * t - R;
+          const kk = Math.round(z), prev = bins.get(kk);
+          if (prev === undefined || r < prev) bins.set(kk, r);
+        }
       }
     }
   }
   return bins;
+}
+
+interface LoopEnv { lo: Map<number, number>; hi: Map<number, number>; zMin: number; zMax: number; rMax: number }
+
+/** Envolventes inferior/superior en radio por mm de Z recorriendo las aristas reales del contorno (sin ordenar vértices). */
+function loopEnvelope(pts: P2[], closed = true): LoopEnv {
+  const lo = new Map<number, number>(), hi = new Map<number, number>();
+  let zMin = Infinity, zMax = -Infinity, rMax = -Infinity;
+  const n = pts.length, lim = closed ? n : n - 1;
+  const put = (k: number, r: number) => {
+    const c0 = lo.get(k); if (c0 === undefined || r < c0) lo.set(k, r);
+    const c1 = hi.get(k); if (c1 === undefined || r > c1) hi.set(k, r);
+  };
+  for (let i = 0; i < lim; i++) {
+    const a = pts[i], b = pts[(i + 1) % n];
+    zMin = Math.min(zMin, a.z, b.z); zMax = Math.max(zMax, a.z, b.z);
+    rMax = Math.max(rMax, a.r, b.r);
+    const k0 = Math.ceil(Math.min(a.z, b.z)), k1 = Math.floor(Math.max(a.z, b.z));
+    if (k0 > k1) { put(Math.round((a.z + b.z) / 2), (a.r + b.r) / 2); continue; }
+    for (let k = k0; k <= k1; k++) {
+      const t = Math.abs(b.z - a.z) < 1e-9 ? 0.5 : (k - a.z) / (b.z - a.z);
+      put(k, a.r + t * (b.r - a.r));
+    }
+  }
+  return { lo, hi, zMin, zMax, rMax };
+}
+
+/** Tramo contiguo más largo del barril (donde la pared interior está alta, fuera del disco/maza). */
+function findBarrel(env: LoopEnv): [number, number, number][] {
+  const ks = [...env.lo.keys()].sort((a, b) => a - b);
+  const pick = (frac: number) => {
+    const runs: [number, number, number][][] = [];
+    let cur: [number, number, number][] = [];
+    for (const k of ks) {
+      const rlo = env.lo.get(k)!;
+      if (rlo > env.rMax * frac) cur.push([k, rlo, env.hi.get(k)!]);
+      else if (cur.length) { runs.push(cur); cur = []; }
+    }
+    if (cur.length) runs.push(cur);
+    runs.sort((a, b) => b.length - a.length);
+    return runs[0] || [];
+  };
+  const b = pick(0.55);
+  return b.length >= 8 ? b : pick(0.35);
+}
+
+/** Distingue automáticamente si un DXF sin palabra clave en el nombre parece casting/preforma o rin terminado. */
+function guessDxfRole(prof: StepProfile, bins: Map<number, number> | null): "rin" | "casting" {
+  const env = loopEnvelope(prof.loop, true);
+  const barrel = findBarrel(env);
+  if (barrel.length < 6) return "rin";
+  const thicks = barrel.map(([, lo, hi]) => hi - lo).sort((a, b) => a - b);
+  const medT = thicks[Math.floor(thicks.length / 2)];
+  if (medT >= 15) return "casting";
+  if (bins && bins.size >= 20 && barrel.length < bins.size * 0.65 && medT >= 12) return "casting";
+  return "rin";
 }
 
 /** Acomoda un perfil de MANDRIL bajo la trayectoria: pared uniforme y sin penetrar. */
@@ -184,24 +245,14 @@ function fitMandrelOverlay(): { ok: boolean; dz: number; flip: boolean; meanW: n
   const prof = S.profile.loop;
   let best: { dz: number; flip: boolean; score: number; meanW: number; minW: number } | null = null;
   for (const flip of [false, true]) {
-    const pts = prof.map((p) => ({ z: flip ? -p.z : p.z, r: p.r })).sort((a, b) => a.z - b.z);
-    const env = new Map<number, number>();
-    for (let i = 1; i < pts.length; i++) {
-      const a = pts[i - 1], b = pts[i];
-      const lo = Math.min(a.z, b.z), hi = Math.max(a.z, b.z);
-      for (let k = Math.ceil(lo); k <= Math.floor(hi); k++) {
-        const t = hi - lo < 1e-9 ? 0 : (k - a.z) / (b.z - a.z);
-        const r = a.r + t * (b.r - a.r);
-        const prev = env.get(k); if (prev === undefined || r > prev) env.set(k, r);
-      }
-    }
-    const rMax = Math.max(...pts.map((p) => p.r));
-    const mz0 = pts[0].z, mz1 = pts[pts.length - 1].z;
+    const pts = prof.map((p) => ({ z: flip ? -p.z : p.z, r: p.r }));
+    const env = loopEnvelope(pts, true);
+    if (!Number.isFinite(env.zMin)) continue;
     const ev = (dz: number) => {
       const w: number[] = [];
       for (const k of keys) {
-        const rm = env.get(Math.round(k - dz));
-        if (rm === undefined || rm < rMax * 0.35) continue;
+        const rm = env.hi.get(Math.round(k - dz));
+        if (rm === undefined || rm < env.rMax * 0.35) continue;
         w.push(bins.get(k)! - rm);
       }
       if (w.length < Math.max(15, keys.length * 0.42)) return null;
@@ -212,58 +263,79 @@ function fitMandrelOverlay(): { ok: boolean; dz: number; flip: boolean; meanW: n
       return { score: std + pen, meanW: mean, minW };
     };
     let lDz = 0, lScore = Infinity;
-    for (let dz = Math.floor(keys[0] - mz1) - 2; dz <= Math.ceil(keys[keys.length - 1] - mz0) + 2; dz += 2) { const r = ev(dz); if (r && r.score < lScore) { lScore = r.score; lDz = dz; } }
+    for (let dz = Math.floor(keys[0] - env.zMax) - 2; dz <= Math.ceil(keys[keys.length - 1] - env.zMin) + 2; dz += 2) { const r = ev(dz); if (r && r.score < lScore) { lScore = r.score; lDz = dz; } }
     if (!Number.isFinite(lScore)) continue;
     for (let dz = lDz - 3; dz <= lDz + 3 + 1e-9; dz += 0.25) { const r = ev(dz); if (r && (!best || r.score < best.score - 1e-9)) best = { dz: r2(dz), flip, ...r }; }
   }
   return best ? { ok: true, dz: best.dz, flip: best.flip, meanW: best.meanW, minW: best.minW } : { ok: false, dz: 0, flip: false, meanW: 0, minW: 0 };
 }
 
-
-/** DXF de rin/casting: elige ΔZ y sentido de Z para que la cara exterior siga la envolvente de contacto del rodillo. */
-function fitOuterToContact(): { ok: boolean; dz: number; flip: boolean } {
+/**
+ * Acomoda un CASTING / PREFORMA de flow forming frente a la trayectoria NC:
+ * el casting es más corto y grueso que el rin terminado; su pared interior del barril asienta
+ * sobre el mandril (bajo la envolvente del rodillo con pared formada uniforme y sin penetración)
+ * y la raíz del barril queda en el inicio de las pasadas sin que el rodillo invada el disco.
+ */
+function fitCastingOverlay(): { ok: boolean; dz: number; flip: boolean; meanW: number; minW: number } {
   const bins = contactBins();
   const keys = [...bins.keys()].sort((a, b) => a - b);
-  if (!S.profile || keys.length < 10) return { ok: false, dz: 0, flip: false };
-  const outer = S.profile.outer.length >= 2 ? S.profile.outer : S.profile.loop;
-  let best: { dz: number; flip: boolean; score: number } | null = null;
+  if (!S.profile || keys.length < 10) return { ok: false, dz: 0, flip: false, meanW: 0, minW: 0 };
+  const ncZ0 = keys[0], ncZ1 = keys[keys.length - 1];
+  const prof = S.profile.loop;
+  let best: { dz: number; flip: boolean; score: number; meanW: number; minW: number } | null = null;
   for (const flip of [false, true]) {
-    const pts = outer.map((p) => ({ z: flip ? -p.z : p.z, r: p.r }));
-    const env = new Map<number, number>();
-    for (let i = 1; i < pts.length; i++) {
-      const a = pts[i - 1], b = pts[i];
-      const lo = Math.min(a.z, b.z), hi = Math.max(a.z, b.z);
-      for (let k = Math.ceil(lo); k <= Math.floor(hi); k++) {
-        const t = Math.abs(b.z - a.z) < 1e-9 ? 0 : (k - a.z) / (b.z - a.z);
-        const r = a.r + t * (b.r - a.r);
-        const prev = env.get(k); if (prev === undefined || r > prev) env.set(k, r);
+    const pts = prof.map((p) => ({ z: flip ? -p.z : p.z, r: p.r }));
+    const env = loopEnvelope(pts, true);
+    const barrel = findBarrel(env);
+    if (barrel.length < 8) continue;
+    const bz0 = barrel[0][0], bz1 = barrel[barrel.length - 1][0];
+    let hasDiscRight = false, hasDiscLeft = false;
+    env.lo.forEach((r, k) => {
+      if (r < env.rMax * 0.45) {
+        if (k > bz1) hasDiscRight = true;
+        if (k < bz0) hasDiscLeft = true;
       }
-    }
-    const rMax = Math.max(...pts.map((p) => p.r));
-    const zs = pts.map((p) => p.z);
+    });
+    const discOnRight = hasDiscRight && !hasDiscLeft;
+    const discOnLeft = hasDiscLeft && !hasDiscRight;
+    const rootLocal = discOnRight ? bz1 : (discOnLeft ? bz0 : null);
     const ev = (dz: number) => {
       const w: number[] = [];
-      for (const k of keys) {
-        const ro = env.get(Math.round(k - dz));
-        if (ro === undefined || ro < rMax * 0.6) continue;
-        w.push(bins.get(k)! - ro);
+      for (const [zc, rIn] of barrel) {
+        const rc = bins.get(Math.round(zc + dz));
+        if (rc === undefined) continue;
+        w.push(rc - rIn);
       }
-      if (w.length < Math.max(8, keys.length * 0.35)) return null;
-      const mean = w.reduce((x, y) => x + y, 0) / w.length;
-      const std = Math.sqrt(w.reduce((x, y) => x + (y - mean) ** 2, 0) / w.length);
-      const meanAbs = w.reduce((x, y) => x + Math.abs(y), 0) / w.length;
-      return { score: std + 0.35 * meanAbs, n: w.length };
+      if (w.length < Math.max(8, barrel.length * 0.55)) return null;
+      const meanW = w.reduce((a, b) => a + b, 0) / w.length;
+      const stdW = Math.sqrt(w.reduce((a, b) => a + (b - meanW) ** 2, 0) / w.length);
+      const minW = Math.min(...w);
+      let pen = (minW < 1.5 ? (1.5 - minW) * 25 : 0) + (meanW < 3 ? (3 - meanW) * 5 : 0) + (meanW > 12 ? (meanW - 12) * 2 : 0);
+      if (rootLocal !== null) {
+        const rootWorld = rootLocal + dz;
+        const tipWorld = (discOnRight ? bz0 : bz1) + dz;
+        if (discOnRight) {
+          const discInv = Math.max(0, ncZ1 - rootWorld);
+          const gapStart = Math.max(0, rootWorld - ncZ1);
+          pen += discInv * 3.0 + gapStart * 0.8 + Math.max(0, ncZ0 - tipWorld) * 2.0;
+        } else {
+          const discInv = Math.max(0, rootWorld - ncZ0);
+          const gapStart = Math.max(0, ncZ0 - rootWorld);
+          pen += discInv * 3.0 + gapStart * 0.8 + Math.max(0, tipWorld - ncZ1) * 2.0;
+        }
+      }
+      return { score: stdW + pen, meanW, minW };
     };
     let lDz = 0, lScore = Infinity;
-    for (let dz = Math.floor(keys[0] - Math.max(...zs)) - 2; dz <= Math.ceil(keys[keys.length - 1] - Math.min(...zs)) + 2; dz += 2) {
+    for (let dz = Math.floor(ncZ0 - bz1) - 5; dz <= Math.ceil(ncZ1 - bz0) + 5; dz += 2) {
       const r = ev(dz); if (r && r.score < lScore) { lScore = r.score; lDz = dz; }
     }
     if (!Number.isFinite(lScore)) continue;
     for (let dz = lDz - 3; dz <= lDz + 3 + 1e-9; dz += 0.25) {
-      const r = ev(dz); if (r && (!best || r.score < best.score - 1e-9)) best = { dz: r2(dz), flip, score: r.score };
+      const r = ev(dz); if (r && (!best || r.score < best.score - 1e-9)) best = { dz: r2(dz), flip, ...r };
     }
   }
-  return best ? { ok: true, dz: best.dz, flip: best.flip } : { ok: false, dz: 0, flip: false };
+  return best ? { ok: true, dz: best.dz, flip: best.flip, meanW: best.meanW, minW: best.minW } : { ok: false, dz: 0, flip: false, meanW: 0, minW: 0 };
 }
 
 function acomodarOverlay() {
@@ -276,26 +348,27 @@ function acomodarOverlay() {
     if (d.radius !== null) { S.yMode = d.radius ? "radius" : "diameter"; if (d.radius) notes.push("Y leído como radio"); }
     try { S.baseProfile = profileFromDxf(S.dxfText, S.yMode, 0); } catch { /* conserva */ }
     S.dr = 0; rebuildProfile();
+    if (!S.roleManual && !/mandril|mandrel|casting|preforma|preform|ascast|bruto|blank/i.test(S.profileName)) {
+      S.role = guessDxfRole(S.profile, contactBins());
+    }
   }
   if (S.role === "mandril") {
     const f = fitMandrelOverlay();
     if (f.ok) {
       S.flip = f.flip; S.dzAuto = f.dz; S.dzFine = 0;
+      S.alignInfo = "Mandril: ΔZ " + f.dz.toFixed(2) + " mm" + (f.flip ? " (Z volteada)" : "");
       S.acStatus = "Mandril ΔZ " + sg(f.dz) + " mm (pared ~" + f.meanW.toFixed(1) + " mm, mín " + f.minW.toFixed(1) + " mm)" + (f.flip ? " · Z volteada" : "") + (notes.length ? " · " + notes.join(", ") : "");
     } else S.acStatus = "No hay suficiente traslape entre el mandril y la trayectoria.";
-  } else if (S.profileKind === "dxf") {
-    const f = fitOuterToContact();
+  } else if (S.role === "casting") {
+    const f = fitCastingOverlay();
     if (f.ok) {
       S.flip = f.flip; S.dzAuto = f.dz; S.dzFine = 0;
-      S.alignInfo = "Auto-alineado: ΔZ " + f.dz.toFixed(2) + " mm" + (f.flip ? " (Z invertida)" : "");
-      S.acStatus = "Perfil (rin/casting) ΔZ " + sg(f.dz) + " mm" + (f.flip ? " · Z invertida" : "") + (notes.length ? " · " + notes.join(", ") : "");
-    } else {
-      autoAlign();
-      S.acStatus = "Perfil (rin/casting) " + S.alignInfo.replace(/^Auto-alineado: /, "") + (notes.length ? " · " + notes.join(", ") : "");
-    }
+      S.alignInfo = "Casting: ΔZ " + f.dz.toFixed(2) + " mm" + (f.flip ? " (Z volteada)" : "");
+      S.acStatus = "Casting ΔZ " + sg(f.dz) + " mm (pared formada ~" + f.meanW.toFixed(1) + " mm, mín " + f.minW.toFixed(1) + " mm)" + (f.flip ? " · Z volteada" : "") + (notes.length ? " · " + notes.join(", ") : "");
+    } else S.acStatus = "No se encontró traslape válido entre el casting y la trayectoria.";
   } else {
     autoAlign();
-    S.acStatus = "Perfil (rin/casting) " + S.alignInfo.replace(/^Auto-alineado: /, "") + (notes.length ? " · " + notes.join(", ") : "");
+    S.acStatus = "Rin terminado " + S.alignInfo.replace(/^Auto-alineado: /, "") + (notes.length ? " · " + notes.join(", ") : "");
   }
   recompute(false); view.fitted = false; renderAll();
 }
@@ -385,7 +458,13 @@ function computeFormedOD(): number | null {
 function recompute(full = true) {
   if (full) recomputePasses();
   S.field = activeField();
-  if (S.profile) {
+  if (S.profile && S.role === "mandril") {
+    S.samples = []; S.ft = []; S.rows = []; S.formedOD = null;
+  } else if (S.profile && S.role === "casting") {
+    S.samples = innerSamples(S.profile.inner, S.profile.loop, 0.25);
+    S.ft = formedThickness(S.samples, S.profile.outer, S.field, mapZ);
+    S.rows = []; S.formedOD = null;
+  } else if (S.profile) {
     S.samples = innerSamples(S.profile.inner, S.profile.loop, 0.25);
     S.ft = formedThickness(S.samples, S.profile.outer, S.field, mapZ);
     S.rows = buildStationRows({ spec: S.spec, ft: S.ft, samplesStpZ: S.samples.map((s) => s.p.z), outerStp: S.profile.outer, rMax: S.profile.stats.rMax, formedOD: null, faceDepth: null });
@@ -397,7 +476,7 @@ function recompute(full = true) {
       const ref = S.formedOD ?? r0.stp;
       r0.status = r0.spec != null && ref != null ? (ref >= r0.spec - 0.01 ? "ok" : "bad") : "na";
     }
-  } else { S.samples = []; S.ft = []; S.rows = []; }
+  } else { S.samples = []; S.ft = []; S.rows = []; S.formedOD = null; }
 }
 
 // ---------------- vista ----------------
@@ -573,9 +652,18 @@ function cursorReadout(): string {
     for (let i = 0; i < S.ft.length; i++) { const f = S.ft[i]; const d = Math.hypot(f.p.z - q.z, f.p.r - q.r); if (d < bd) { bd = d; bi = i; } }
     if (bi >= 0 && bd < 25 / Math.max(1, view.scale) + 6) {
       const f = S.ft[bi];
-      s += " · Espesor CAD " + (Number.isFinite(f.tStp) ? f.tStp.toFixed(2) : "—");
-      s += " · Formado " + (Number.isFinite(f.tFormed) ? f.tFormed.toFixed(2) : "—");
-      if (Number.isFinite(f.tStp) && Number.isFinite(f.tFormed)) { const d = f.tFormed - f.tStp; s += " · Sobrante " + (d >= 0 ? "+" : "") + d.toFixed(2) + " mm"; }
+      if (S.role === "casting") {
+        s += " · Pared casting " + (Number.isFinite(f.tStp) ? f.tStp.toFixed(2) : "—");
+        s += " · Pared formada " + (Number.isFinite(f.tFormed) ? f.tFormed.toFixed(2) : "—");
+        if (Number.isFinite(f.tStp) && Number.isFinite(f.tFormed)) {
+          const red = f.tStp - f.tFormed;
+          s += red >= 0 ? " · Reducción " + red.toFixed(2) + " mm" : " · Dif +" + (-red).toFixed(2) + " mm";
+        }
+      } else {
+        s += " · Espesor CAD " + (Number.isFinite(f.tStp) ? f.tStp.toFixed(2) : "—");
+        s += " · Formado " + (Number.isFinite(f.tFormed) ? f.tFormed.toFixed(2) : "—");
+        if (Number.isFinite(f.tStp) && Number.isFinite(f.tFormed)) { const d = f.tFormed - f.tStp; s += " · Sobrante " + (d >= 0 ? "+" : "") + d.toFixed(2) + " mm"; }
+      }
     }
   }
   return s;
@@ -656,7 +744,7 @@ async function loadStep(file: File) {
   try {
     const t0 = performance.now();
     const prof = extractStepProfile(await file.text());
-    setProfileBase(prof, "stp"); S.dxfText = null; S.dxfRaw = null; S.role = "rin"; S.acStatus = ""; S.profileName = file.name;
+    setProfileBase(prof, "stp"); S.dxfText = null; S.dxfRaw = null; S.role = "rin"; S.roleManual = false; S.acStatus = ""; S.profileName = file.name;
     S.messages = prof.warnings.map((w) => ({ kind: "info" as const, text: w }));
     S.messages.push({ kind: "info", text: "STP leído en " + (performance.now() - t0).toFixed(0) + " ms · Ø máx " + prof.stats.odMax.toFixed(2) });
     if (S.sim) autoAlign();
@@ -672,10 +760,14 @@ async function loadDxfProfile(file: File) {
     const prof = profileFromDxf(text, S.yMode, 0);
     setProfileBase(prof, "dxf");
     S.profileName = file.name;
-    S.role = /mandril|mandrel/i.test(file.name) ? "mandril" : "rin";
+    S.roleManual = false;
+    S.role = /mandril|mandrel/i.test(file.name) ? "mandril"
+      : /casting|preforma|preform|ascast|bruto|blank/i.test(file.name) ? "casting"
+      : guessDxfRole(prof, S.sim ? contactBins() : null);
     S.acStatus = "";
+    const roleLabel = S.role === "mandril" ? "mandril" : S.role === "casting" ? "casting / preforma" : "rin terminado";
     S.messages = prof.warnings.map((w) => ({ kind: "info" as const, text: w }));
-    S.messages.push({ kind: "info", text: "DXF leído · Ø máx " + prof.stats.odMax.toFixed(2) + " · tratado como " + (S.role === "mandril" ? "mandril" : "rin / casting") + " (puedes cambiarlo en Acomodo rápido)." });
+    S.messages.push({ kind: "info", text: "DXF leído · Ø máx " + prof.stats.odMax.toFixed(2) + " · tratado como " + roleLabel + " (puedes cambiarlo en Acomodo rápido)." });
     if (S.sim) acomodarOverlay();
     recompute(); view.fitted = false; renderAll();
   } catch (e) { S.messages = [{ kind: "err", text: "No se pudo leer el DXF: " + (e as Error).message }]; renderAll(); }
@@ -726,7 +818,7 @@ function handleFiles(files: FileList | File[]) {
 }
 
 function loadDemo() {
-  setProfileBase(demoProfile(), "demo"); S.dxfText = null; S.dxfRaw = null; S.role = "rin"; S.profileName = "Demo genérica (perfil inventado)";
+  setProfileBase(demoProfile(), "demo"); S.dxfText = null; S.dxfRaw = null; S.role = "rin"; S.roleManual = false; S.acStatus = ""; S.profileName = "Demo genérica (perfil inventado)";
   S.sim = simulateNc(demoNc()); S.ncName = "Demo genérica (NC inventado)"; S.passOn = {};
   for (const t of S.sim.tools) if (!prefs.tools[t]) prefs.tools[t] = { ...defaultTool(t) };
   S.spec = demoSpec(); S.specName = "Demo genérica";
@@ -818,7 +910,7 @@ function acomodoPanelHtml(): string {
     '<h2>Acomodo rápido (perfil ↔ trayectoria)</h2>' +
     '<p class="small muted">Overlay tiene un solo perfil (STP o DXF) frente al programa NC; no hay una capa de mandril separada. Estos controles mueven ese perfil. El programa NC nunca se modifica.</p>' +
     alert +
-    '<label class="chk">El perfil cargado es <select id="acRole" class="sel"><option value="rin" ' + (S.role === "rin" ? "selected" : "") + '>Rin / casting (lado rodillo)</option><option value="mandril" ' + (S.role === "mandril" ? "selected" : "") + '>Mandril (va debajo de la trayectoria)</option></select></label>' +
+    '<label class="chk">El perfil cargado es <select id="acRole" class="sel"><option value="rin" ' + (S.role === "rin" ? "selected" : "") + '>Rin terminado (perfil exterior)</option><option value="casting" ' + (S.role === "casting" ? "selected" : "") + '>Casting / preforma (sin formar)</option><option value="mandril" ' + (S.role === "mandril" ? "selected" : "") + '>Mandril (debajo de la trayectoria)</option></select></label>' +
     (S.profileKind === "dxf" ? '<label class="chk">DXF Y <select id="acYMode" class="sel"><option value="diameter" ' + (S.yMode === "diameter" ? "selected" : "") + '>Diámetro</option><option value="radius" ' + (S.yMode === "radius" ? "selected" : "") + '>Radio</option></select></label>' : "") +
     '<div class="row" style="margin-top:8px;flex-wrap:wrap;gap:6px">' +
       '<button class="btn primary" id="btnAcAuto">✨ Acomodar automático</button>' +
@@ -953,16 +1045,16 @@ function renderAllInner() {
         <canvas id="view"></canvas>
         <div class="readout" id="readout"></div>
         <div class="legend">
-          <span style="--c:${prefs.light ? LIGHT.outer : DARK.outer}">STP exterior</span>
-          <span style="--c:${prefs.light ? LIGHT.inner : DARK.inner}">STP interior (mandril)</span>
-          <span style="--c:${prefs.light ? LIGHT.env : DARK.env}">Envolvente formada (rodillo)</span>
+          <span style="--c:${prefs.light ? LIGHT.outer : DARK.outer}">${S.role === "mandril" ? "Mandril" : S.role === "casting" ? "Casting exterior" : "STP exterior"}</span>
+          ${S.role === "mandril" ? "" : `<span style="--c:${prefs.light ? LIGHT.inner : DARK.inner}">${S.role === "casting" ? "Casting interior (lado mandril)" : "STP interior (mandril)"}</span>`}
+          ${S.role === "mandril" ? "" : `<span style="--c:${prefs.light ? LIGHT.env : DARK.env}">Envolvente formada (rodillo)</span>`}
           <span style="--c:#60a5fa">Centros NC (punteado)</span>
         </div>
       </div>
       <section class="panel" style="margin-top:10px">
         <h2>Comparativa ①–⑪ · STP vs formado vs mínimo</h2>
         <div class="scroll"><table id="cmp"><thead><tr><th class="l">Cota</th><th>Mínimo</th><th>STP</th><th>Formado</th><th>Sobrante</th><th>Estado</th><th class="l">Nota</th></tr></thead><tbody>
-        ${S.rows.length ? S.rows.map((r) => `<tr><td class="l">${r.label} ${esc(r.name)}</td><td>${r.spec == null ? "—" : (r.kind === "od" ? "≥ Ø" : r.kind === "thick" ? "≥ " : "") + fmt(r.spec)}</td><td>${r.kind === "od" && r.stp != null ? "Ø" : ""}${fmt(r.stp)}</td><td>${r.kind === "od" && r.formed != null ? "Ø" : ""}${fmt(r.formed)}</td><td>${r.surplus == null ? "—" : (r.surplus >= 0 ? "+" : "") + fmt(r.surplus)}</td><td><span class="st ${r.status}">${statusTxt(r.status)}</span></td><td class="l small muted">${esc(r.note)}</td></tr>`).join("") : `<tr><td colspan="7" class="l muted">Carga un STP (o la demo) para calcular la tabla.</td></tr>`}
+        ${S.rows.length ? S.rows.map((r) => `<tr><td class="l">${r.label} ${esc(r.name)}</td><td>${r.spec == null ? "—" : (r.kind === "od" ? "≥ Ø" : r.kind === "thick" ? "≥ " : "") + fmt(r.spec)}</td><td>${r.kind === "od" && r.stp != null ? "Ø" : ""}${fmt(r.stp)}</td><td>${r.kind === "od" && r.formed != null ? "Ø" : ""}${fmt(r.formed)}</td><td>${r.surplus == null ? "—" : (r.surplus >= 0 ? "+" : "") + fmt(r.surplus)}</td><td><span class="st ${r.status}">${statusTxt(r.status)}</span></td><td class="l small muted">${esc(r.note)}</td></tr>`).join("") : `<tr><td colspan="7" class="l muted">${S.role === "casting" ? "Perfil en modo Casting / preforma (sin formar): la comparativa ①–⑪ y el sobrante aplican a un rin terminado (STP/DXF). En el plano puedes ver la pared del casting y la pared formada por el rodillo." : S.role === "mandril" ? "Perfil en modo Mandril: la comparativa de espesores ①–⑪ aplica a un rin terminado (STP/DXF)." : "Carga un STP (o la demo) para calcular la tabla."}</td></tr>`}
         </tbody></table></div>
         <div class="small muted" style="margin-top:6px">Espesores en mm medidos sobre la normal del perfil interior. Sobrante = formado − STP. Las estaciones ②–⑩ se ubican donde el espesor STP coincide con la cota, del frente hacia atrás.</div>
       </section>
@@ -984,7 +1076,7 @@ function bindUI() {
   ($("fNc") as HTMLInputElement).onchange = (e) => handleFiles((e.target as HTMLInputElement).files || []);
   ($("fXls") as HTMLInputElement).onchange = (e) => handleFiles((e.target as HTMLInputElement).files || []);
   ($("fImg") as HTMLInputElement).onchange = (e) => handleFiles((e.target as HTMLInputElement).files || []);
-  $("autoAlign").onclick = () => { autoAlign(); recompute(false); renderAll(); };
+  $("autoAlign").onclick = () => { if (S.role === "rin") { autoAlign(); recompute(false); renderAll(); } else acomodarOverlay(); };
   bindAcomodoOverlay();
   ($("flip") as HTMLInputElement).onchange = (e) => { S.flip = (e.target as HTMLInputElement).checked; recompute(false); view.fitted = false; renderAll(); };
   ($("dzAuto") as HTMLInputElement).onchange = (e) => { S.dzAuto = parseFloat((e.target as HTMLInputElement).value) || 0; recompute(false); renderAll(); };
@@ -1047,7 +1139,7 @@ function bindAcomodoOverlay() {
   on("btnAcDrag", () => startOvMode("drag"));
   on("btnAcTwo", () => startOvMode("two"));
   const role = document.getElementById("acRole") as HTMLSelectElement | null;
-  if (role) role.onchange = () => { S.role = role.value === "mandril" ? "mandril" : "rin"; renderAll(); };
+  if (role) role.onchange = () => { S.role = (role.value === "mandril" || role.value === "casting") ? role.value : "rin"; S.roleManual = true; if (S.profile && S.sim) acomodarOverlay(); else { recompute(false); renderAll(); } };
   const ym = document.getElementById("acYMode") as HTMLSelectElement | null;
   if (ym) ym.onchange = () => {
     S.yMode = ym.value === "radius" ? "radius" : "diameter";
