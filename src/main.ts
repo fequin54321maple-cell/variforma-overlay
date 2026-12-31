@@ -10,6 +10,7 @@ import { saveFile } from "./core/saveFile";
 import { demoProfile, demoNc, demoSpec } from "./core/demo";
 import { parseDxf } from "./core/dxf";
 import { dxfRawInfo, isBelowAxis, profileFromDxf, type DxfRaw } from "./core/dxfProfile";
+import { IDENTITY_ADJUST, isIdentityAdjust, measureZR, applyDimAdjust, computeDimAdjust, diffDimsWarning, parseMm, type DimAdjust } from "./core/realDims";
 import { renderImgMode, setStpGetter, imgModeResize, imgModeDebug } from "./imgMode";
 
 const LS_KEY = "variforma-overlay-v1";
@@ -53,6 +54,14 @@ const S = {
   baseProfile: null as StepProfile | null,
   yMode: "diameter" as "diameter" | "radius",
   dr: 0,
+  dimAdj: { ...IDENTITY_ADJUST } as DimAdjust,
+  dimTargetL: "",
+  dimTargetDMax: "",
+  dimTargetDMin: "",
+  dimTwoPts: [] as P2[],
+  dimTwoMm: "",
+  dimTwoAxis: "z" as "z" | "dia" | "both",
+  dimStatus: "",
   role: "rin" as "rin" | "casting" | "mandril",
   roleManual: false,
   acStatus: "",
@@ -99,13 +108,20 @@ const sg = (v: number) => (v >= 0 ? "+" : "") + v.toFixed(2);
 /** Reconstruye S.profile desde la base aplicando dr (desplazamiento radial). */
 function rebuildProfile() {
   if (!S.baseProfile) return;
-  const sh = (p: P2) => ({ z: p.z, r: Math.max(0, p.r + S.dr) });
   const b = S.baseProfile;
-  S.profile = S.dr === 0 ? b : { ...b, loop: b.loop.map(sh), inner: b.inner.map(sh), outer: b.outer.map(sh) };
+  const tr = (arr: P2[]) => {
+    const sc = applyDimAdjust(arr, S.dimAdj);
+    return S.dr === 0 ? sc : sc.map((p) => ({ z: p.z, r: Math.max(0, p.r + S.dr) }));
+  };
+  if (S.dr === 0 && isIdentityAdjust(S.dimAdj)) { S.profile = b; return; }
+  const loop = tr(b.loop), inner = tr(b.inner), outer = tr(b.outer);
+  const d = measureZR(loop);
+  S.profile = { ...b, loop, inner, outer, stats: { ...b.stats, zMin: d.zMin, zMax: d.zMax, odMax: d.diaMax } };
 }
 
 function setProfileBase(p: StepProfile, kind: "stp" | "dxf" | "demo") {
   S.baseProfile = p; S.profileKind = kind; S.dr = 0;
+  S.dimAdj = { ...IDENTITY_ADJUST }; S.dimTwoPts = []; S.dimTwoMm = ""; S.dimStatus = "";
   rebuildProfile();
 }
 
@@ -379,25 +395,26 @@ function nudgeOverlay(dz: number, dr: number) {
   recompute(false); renderAll(); updateOvHud();
 }
 
-let ovMode: null | { kind: "drag" | "two"; step: 1 | 2; p1: { z: number; r: number } | null; lockX: boolean; includeX: boolean } = null;
+let ovMode: null | { kind: "drag" | "two" | "measure"; step: 1 | 2; p1: { z: number; r: number } | null; lockX: boolean; includeX: boolean } = null;
 let ovHud: HTMLElement | null = null;
 function updateOvHud() {
   if (!ovHud || !ovMode) return;
   const t = ovHud.querySelector(".ac-hud-title"); if (!t) return;
   const pos = "ΔZ " + sg(dzTotal()) + " · ΔR " + sg(S.dr);
-  t.textContent = ovMode.kind === "drag" ? "✋ Arrastra el perfil: " + pos : ovMode.step === 1 ? "📍 Paso 1/2: toca un punto de referencia en el perfil" : "📍 Paso 2/2: ahora toca dónde debe quedar en la trayectoria";
+  t.textContent = ovMode.kind === "drag" ? "✋ Arrastra el perfil: " + pos : ovMode.kind === "measure" ? (ovMode.step === 1 ? "📏 Medir 1/2: toca el primer extremo de la cota en la pieza" : "📏 Medir 2/2: toca el segundo extremo de la cota en la pieza") : ovMode.step === 1 ? "📍 Paso 1/2: toca un punto de referencia en el perfil" : "📍 Paso 2/2: ahora toca dónde debe quedar en la trayectoria";
 }
 function stopOvMode() {
   ovMode = null; canvas.classList.remove("ac-drag", "ac-tap");
   if (ovHud) ovHud.hidden = true;
-  for (const id of ["btnAcDrag", "btnAcTwo"]) { const b = document.getElementById(id); if (b) { b.classList.remove("on"); b.setAttribute("aria-pressed", "false"); } }
+  for (const id of ["btnAcDrag", "btnAcTwo", "btnOvDimTwo"]) { const b = document.getElementById(id); if (b) { b.classList.remove("on"); b.setAttribute("aria-pressed", "false"); } }
 }
-function startOvMode(kind: "drag" | "two") {
+function startOvMode(kind: "drag" | "two" | "measure") {
   if (ovMode && ovMode.kind === kind) { stopOvMode(); return; }
   stopOvMode();
   ovMode = { kind, step: 1, p1: null, lockX: false, includeX: false };
   canvas.classList.add(kind === "drag" ? "ac-drag" : "ac-tap");
-  const b = document.getElementById(kind === "drag" ? "btnAcDrag" : "btnAcTwo"); if (b) { b.classList.add("on"); b.setAttribute("aria-pressed", "true"); }
+  const btnId = kind === "drag" ? "btnAcDrag" : kind === "measure" ? "btnOvDimTwo" : "btnAcTwo";
+  const b = document.getElementById(btnId); if (b) { b.classList.add("on"); b.setAttribute("aria-pressed", "true"); }
   if (!ovHud || !ovHud.isConnected) {
     ovHud = document.createElement("div"); ovHud.className = "ac-hud"; ovHud.id = "acHud";
     (canvas.parentElement || document.body).appendChild(ovHud);
@@ -692,7 +709,7 @@ function setupCanvas() {
         const w = { z: invX(p.x), r: invY(p.y) };
         nudgeOverlay(w.z - ovDragPrev.z, ovMode.lockX ? 0 : w.r - ovDragPrev.r);
         ovDragPrev = w;
-      } else if (ovMode.kind === "two" && ovTap) ovTap.moved = Math.max(ovTap.moved, Math.hypot(e.clientX - ovTap.x, e.clientY - ovTap.y));
+      } else if ((ovMode.kind === "two" || ovMode.kind === "measure") && ovTap) ovTap.moved = Math.max(ovTap.moved, Math.hypot(e.clientX - ovTap.x, e.clientY - ovTap.y));
       return;
     }
     if (pointers.has(e.pointerId)) {
@@ -715,7 +732,12 @@ function setupCanvas() {
   const end = (e: PointerEvent) => {
     pointers.delete(e.pointerId); pinchDist = 0;
     if (ovMode && ovMode.kind === "drag") ovDragPrev = null;
-    if (ovMode && ovMode.kind === "two" && ovTap && ovTap.moved < 8) {
+    if (ovMode && ovMode.kind === "measure" && ovTap && ovTap.moved < 8) {
+      const rect = canvas.getBoundingClientRect();
+      const w = { z: invX(ovTap.x - rect.left), r: invY(ovTap.y - rect.top) };
+      if (ovMode.step === 1) { ovMode.p1 = w; ovMode.step = 2; S.dimTwoPts = [w]; updateOvHud(); }
+      else if (ovMode.p1) { S.dimTwoPts = [ovMode.p1, w]; stopOvMode(); renderAll(); }
+    } else if (ovMode && ovMode.kind === "two" && ovTap && ovTap.moved < 8) {
       const rect = canvas.getBoundingClientRect();
       const w = { z: invX(ovTap.x - rect.left), r: invY(ovTap.y - rect.top) };
       if (ovMode.step === 1) { ovMode.p1 = w; ovMode.step = 2; }
@@ -924,6 +946,7 @@ function acomodoPanelHtml(): string {
       '<button class="btn small" data-acdr="-1">−1</button><button class="btn small" data-acdr="-0.1">−0.1</button><button class="btn small" data-acdr="0.1">+0.1</button><button class="btn small" data-acdr="1">+1</button>' +
     '</div>' +
     '<div class="small" id="stAcomodo" style="margin-top:6px">' + esc(S.acStatus || ("ΔZ " + sg(dzTotal()) + " mm · ΔR " + sg(S.dr) + " mm" + (S.flip ? " · Z invertida" : ""))) + '</div>' +
+    renderOvRealDimsHtml() +
     '<details class="ac-guide"><summary>❓ ¿Dónde va Z0 / X0?</summary><div class="small">' +
       '<p><b>X0</b> es la línea de centro (eje del rin). El perfil debe quedar <b>arriba</b> del eje; si el DXF viene debajo, Overlay lo sube.</p>' +
       '<p><b>Z0</b> es el origen axial del programa NC. El perfil se corre en Z hasta coincidir con la trayectoria del rodillo.</p>' +
@@ -1132,12 +1155,66 @@ renderAll();
   mode: () => appMode,
 };
 
+function renderOvRealDimsHtml(): string {
+  if (!S.profile) return "";
+  const cur = measureZR(S.profile.loop);
+  const tL = parseMm(S.dimTargetL), tMax = parseMm(S.dimTargetDMax), tMin = parseMm(S.dimTargetDMin);
+  const warn = diffDimsWarning(cur, tL, tMax, tMin);
+  const twoInfo = S.dimTwoPts.length === 2
+    ? "Medido: ΔZ=" + Math.abs(S.dimTwoPts[1].z - S.dimTwoPts[0].z).toFixed(2) + " mm · ΔØ=" + (2 * Math.abs(S.dimTwoPts[1].r - S.dimTwoPts[0].r)).toFixed(2) + " mm"
+    : "";
+  return '<div class="ac-realdims" style="margin-top:10px;padding:8px;border:1px solid #334155;border-radius:8px">' +
+    '<div class="small"><b>📐 Ajustar con medidas reales</b> <span style="opacity:.75">(no modifica el NC)</span></div>' +
+    '<div class="small" id="stOvDims" style="margin:4px 0">Actual: L = <b>' + cur.length.toFixed(2) + '</b> mm · Ø máx = <b>' + cur.diaMax.toFixed(2) + '</b> mm · Ø mín = <b>' + cur.diaMin.toFixed(2) + '</b> mm</div>' +
+    '<div class="row" style="flex-wrap:wrap;gap:6px;margin-top:4px">' +
+      '<label class="small">Largo Z (mm) <input type="text" inputmode="decimal" id="ovDimL" style="width:78px" placeholder="' + cur.length.toFixed(1) + '" value="' + esc(S.dimTargetL) + '"></label>' +
+      '<label class="small">Ø máx (mm) <input type="text" inputmode="decimal" id="ovDimDMax" style="width:78px" placeholder="' + cur.diaMax.toFixed(1) + '" value="' + esc(S.dimTargetDMax) + '"></label>' +
+      '<label class="small">2.º Ø (mm) <input type="text" inputmode="decimal" id="ovDimDMin" style="width:74px" placeholder="opcional" value="' + esc(S.dimTargetDMin) + '"></label>' +
+    '</div>' +
+    '<div class="row" style="flex-wrap:wrap;gap:6px;margin-top:6px">' +
+      '<button class="btn small" id="btnOvDimTwo" aria-pressed="false">📏 Medir 2 puntos ' + (S.dimTwoPts.length === 2 ? "✓" : S.dimTwoPts.length + "/2") + '</button>' +
+      '<select id="ovDimAxis" class="sel"><option value="z" ' + (S.dimTwoAxis === "z" ? "selected" : "") + '>Cota en Z</option><option value="dia" ' + (S.dimTwoAxis === "dia" ? "selected" : "") + '>Cota en Ø</option><option value="both" ' + (S.dimTwoAxis === "both" ? "selected" : "") + '>Ambos</option></select>' +
+      (S.dimTwoPts.length === 2 ? '<input type="text" inputmode="decimal" id="ovDimTwoMm" style="width:74px" placeholder="mm reales" value="' + esc(S.dimTwoMm) + '">' : '') +
+    '</div>' +
+    (twoInfo ? '<div class="small" style="margin-top:4px;opacity:.85">' + esc(twoInfo) + '</div>' : '') +
+    (warn ? '<div class="small" style="margin-top:4px;color:#f59e0b">' + esc(warn) + '</div>' : '') +
+    (S.dimStatus ? '<div class="small" id="stOvDimApply" style="margin-top:4px;color:#4ade80">' + esc(S.dimStatus) + '</div>' : '') +
+    '<div class="row" style="gap:6px;margin-top:6px">' +
+      '<button class="btn primary small" id="btnOvDimApply">✓ Aplicar medidas</button>' +
+      '<button class="btn small" id="btnOvDimReset" ' + (isIdentityAdjust(S.dimAdj) ? "disabled" : "") + '>↺ Restablecer medidas</button>' +
+    '</div>' +
+  '</div>';
+}
+
 function bindAcomodoOverlay() {
   const on = (id: string, fn: () => void) => { const b = document.getElementById(id); if (b) (b as HTMLButtonElement).onclick = fn; };
   on("btnAcAuto", () => acomodarOverlay());
   on("btnAcFix", () => acomodarOverlay());
   on("btnAcDrag", () => startOvMode("drag"));
   on("btnAcTwo", () => startOvMode("two"));
+  on("btnOvDimTwo", () => startOvMode("measure"));
+  const iL = document.getElementById("ovDimL") as HTMLInputElement | null; if (iL) iL.oninput = () => { S.dimTargetL = iL.value; };
+  const iMax = document.getElementById("ovDimDMax") as HTMLInputElement | null; if (iMax) iMax.oninput = () => { S.dimTargetDMax = iMax.value; };
+  const iMin = document.getElementById("ovDimDMin") as HTMLInputElement | null; if (iMin) iMin.oninput = () => { S.dimTargetDMin = iMin.value; };
+  const iTwo = document.getElementById("ovDimTwoMm") as HTMLInputElement | null; if (iTwo) iTwo.oninput = () => { S.dimTwoMm = iTwo.value; };
+  const iAx = document.getElementById("ovDimAxis") as HTMLSelectElement | null; if (iAx) iAx.onchange = () => { S.dimTwoAxis = iAx.value as "z" | "dia" | "both"; };
+  on("btnOvDimApply", () => {
+    if (!S.profile) return;
+    const cur = measureZR(S.profile.loop);
+    const tTwo = parseMm(S.dimTwoMm);
+    const twoPt = S.dimTwoPts.length === 2 && tTwo ? { a: S.dimTwoPts[0], b: S.dimTwoPts[1], realMm: tTwo, axis: S.dimTwoAxis } : undefined;
+    const res = computeDimAdjust({ prev: S.dimAdj, current: cur, targetLength: parseMm(S.dimTargetL), targetDiaMax: parseMm(S.dimTargetDMax), targetDiaMin: parseMm(S.dimTargetDMin), twoPt });
+    if (!res.ok) { S.dimStatus = res.summary; renderAll(); return; }
+    S.dimAdj = res.adj;
+    S.dimStatus = res.summary + (res.warning ? " " + res.warning : "");
+    S.dimTwoPts = []; S.dimTwoMm = "";
+    rebuildProfile(); recompute(false); view.fitted = false; renderAll();
+  });
+  on("btnOvDimReset", () => {
+    S.dimAdj = { ...IDENTITY_ADJUST }; S.dimTwoPts = []; S.dimTwoMm = "";
+    S.dimStatus = "Medidas restablecidas al DXF/STP original.";
+    rebuildProfile(); recompute(false); view.fitted = false; renderAll();
+  });
   const role = document.getElementById("acRole") as HTMLSelectElement | null;
   if (role) role.onchange = () => { S.role = (role.value === "mandril" || role.value === "casting") ? role.value : "rin"; S.roleManual = true; if (S.profile && S.sim) acomodarOverlay(); else { recompute(false); renderAll(); } };
   const ym = document.getElementById("acYMode") as HTMLSelectElement | null;

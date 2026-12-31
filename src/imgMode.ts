@@ -1,7 +1,8 @@
 // Asistente "✏️ Plano (PDF / Imagen) → DXF 1:1". Todo se procesa localmente.
 import { buildDxf } from "./core/export";
 import { saveFile } from "./core/saveFile";
-import { imgToZR, zrToImg, pxPerMmFrom, toGray, snapToLine, calibDirs, type IP, type ZR, type Calib, type Gray } from "./core/imgdxf";
+import { imgToZR, zrToImg, pxPerMmFrom, pxPerMmAxis, isNearlyAxis, toGray, snapToLine, calibDirs, type IP, type ZR, type Calib, type Gray } from "./core/imgdxf";
+import { IDENTITY_ADJUST, isIdentityAdjust, measureZR, applyDimAdjust, computeDimAdjust, diffDimsWarning, parseMm, type DimAdjust } from "./core/realDims";
 import { edgeMask, magicWand, smoothContour, type WandOptions } from "./core/magicWand";
 import { makeCanvas, openImage, openPdf, releaseCanvas, renderPdfPage, type LocalPdf } from "./pdfLoader";
 import "./imgMode.css";
@@ -9,7 +10,7 @@ import "./imgMode.css";
 export interface StpSource { name: string; inner: ZR[] }
 interface TracePt { img?: IP; mm?: ZR }
 type Closed = "no" | "inicio" | "eje";
-type Tool = "crop" | "scale" | "origin" | "magic" | "wall" | "erase" | "manual" | "pan";
+type Tool = "crop" | "scale" | "scaleR" | "origin" | "measure2" | "magic" | "wall" | "erase" | "manual" | "pan";
 interface Rect { x: number; y: number; w: number; h: number }
 interface Stroke { kind: "wall" | "erase"; pts: IP[]; width: number }
 interface Snapshot {
@@ -28,6 +29,17 @@ const M = {
   scalePts: [] as IP[],
   knownMm: "",
   halfDia: false,
+  scalePtsR: [] as IP[],
+  knownMmR: "",
+  halfDiaR: true,
+  dimAdj: { ...IDENTITY_ADJUST } as DimAdjust,
+  dimTargetL: "",
+  dimTargetDMax: "",
+  dimTargetDMin: "",
+  dimTwoPts: [] as IP[],
+  dimTwoMm: "",
+  dimTwoAxis: "z" as "z" | "dia" | "both",
+  dimStatus: "",
   origin: null as IP | null,
   rot: 0, flipZ: false, flipR: false,
   piece: "mandril" as "mandril" | "preforma",
@@ -70,16 +82,40 @@ const f2 = (v: number) => Number.isFinite(v) ? v.toFixed(2) : "—";
 const copy = (p: IP): IP => ({ x: p.x, y: p.y });
 
 function knownMmNum(): number { return parseFloat(M.knownMm.replace(",", ".")); }
+function knownMmRNum(): number { return parseFloat(M.knownMmR.replace(",", ".")); }
 function pxPerMm(): number | null {
   if (M.scalePts.length < 2) return null;
-  // Media sección: la cota va del centro al borde, pero su valor es un diámetro → el tramo mide Ø/2.
   const mm = M.halfDia ? knownMmNum() / 2 : knownMmNum();
-  const k = pxPerMmFrom(M.scalePts[0], M.scalePts[1], mm);
+  const { zd, rd } = calibDirs(M);
+  const a = M.scalePts[0], b = M.scalePts[1];
+  // Proyecta al eje Z u Ø si el trazo está dentro de 20° para evitar error por toque diagonal.
+  let k: number | null;
+  if (isNearlyAxis(a, b, zd)) k = pxPerMmAxis(a, b, mm, zd);
+  else if (isNearlyAxis(a, b, rd)) k = pxPerMmAxis(a, b, mm, rd);
+  else k = pxPerMmFrom(a, b, mm);
   return k && Number.isFinite(k) ? k : null;
+}
+function pxPerMmR(): number | null {
+  if (M.scalePtsR.length < 2) return null;
+  const mm = M.halfDiaR ? knownMmRNum() / 2 : knownMmRNum();
+  const { rd } = calibDirs(M);
+  const k = pxPerMmAxis(M.scalePtsR[0], M.scalePtsR[1], mm, rd);
+  return k && Number.isFinite(k) ? k : null;
+}
+function scaleDiffPct(): number | null {
+  const kz = pxPerMm(), kr = pxPerMmR();
+  if (!kz || !kr) return null;
+  return Math.abs(kz / kr - 1) * 100;
+}
+function scale1DiagonalWarn(): boolean {
+  if (M.scalePts.length < 2) return false;
+  const { zd, rd } = calibDirs(M);
+  return !isNearlyAxis(M.scalePts[0], M.scalePts[1], zd) && !isNearlyAxis(M.scalePts[0], M.scalePts[1], rd);
 }
 function calib(): Calib | null {
   const k = pxPerMm();
-  return k && M.origin ? { pxPerMm: k, origin: M.origin, rot: M.rot, flipZ: M.flipZ, flipR: M.flipR } : null;
+  const kr = pxPerMmR();
+  return k && M.origin ? { pxPerMm: k, pxPerMmR: kr || undefined, origin: M.origin, rot: M.rot, flipZ: M.flipZ, flipR: M.flipR } : null;
 }
 function ptZR(p: TracePt): ZR | null {
   if (p.mm) return p.mm;
@@ -99,10 +135,16 @@ export function contourBelowAxis(): boolean {
   for (const p of M.pts) { const q = ptZR(p); if (!q) continue; if (q.r < -0.5) neg++; else if (q.r > 0.5) pos++; }
   return neg > pos;
 }
+export function contourCrossesAxis(): boolean {
+  let rMin = Infinity, rMax = -Infinity;
+  for (const p of M.pts) { const q = ptZR(p); if (!q) continue; if (q.r < rMin) rMin = q.r; if (q.r > rMax) rMax = q.r; }
+  return rMin < -15 && rMax > 15;
+}
 export function contourZR(): ZR[] {
-  const out: ZR[] = [];
+  const raw: ZR[] = [];
   const up = contourBelowAxis() ? -1 : 1; // el perfil sale siempre arriba del eje
-  for (const p of M.pts) { const q = ptZR(p); if (q) out.push({ z: q.z, r: up * q.r }); }
+  for (const p of M.pts) { const q = ptZR(p); if (q) raw.push({ z: q.z, r: up * q.r }); }
+  const out = applyDimAdjust(raw, M.dimAdj);
   if (out.length >= 2 && M.closed === "inicio") out.push({ ...out[0] });
   if (out.length >= 2 && M.closed === "eje") {
     const a = out[0], b = out[out.length - 1];
@@ -115,21 +157,18 @@ export function contourDxf(): string {
   return buildDxf([{ layer, pts: contourZR(), closed: M.closed !== "no" }], { diameter: true });
 }
 function dimensions() {
-  const c = contourZR();
-  let zMin = Infinity, zMax = -Infinity, rMax = 0;
-  for (const q of c) {
-    zMin = Math.min(zMin, q.z); zMax = Math.max(zMax, q.z);
-    rMax = Math.max(rMax, Math.abs(q.r));
-  }
-  return { zMin, zMax, length: zMax - zMin, diameter: 2 * rMax };
+  const d = measureZR(contourZR());
+  return { zMin: d.zMin, zMax: d.zMax, length: d.length, diameter: d.diaMax, diaMin: d.diaMin };
 }
 function summary(): string {
   if (!M.pts.length) return "0 vértices · Z: — · Ø máx: —";
   if (!contourZR().length) return M.pts.length + " vértices · falta calibrar para ver mm";
   const d = dimensions();
-  let t = M.pts.length + " vértices · Z: " + f2(d.zMin) + " → " + f2(d.zMax) + " mm (L=" + f2(d.length) + " mm) · Ø máx: " + f2(d.diameter) + " mm";
-  if (contourBelowAxis()) t += " · perfil debajo del eje: se guardará arriba";
-  if (d.diameter < 80 || d.diameter > 900) t += " · ⚠ Ø improbable: revisa la cota y si es media sección";
+  let t = M.pts.length + " vértices · L=" + f2(d.length) + " mm (Z " + f2(d.zMin) + "→" + f2(d.zMax) + ") · Ø máx " + f2(d.diameter) + " mm · Ø mín " + f2(d.diaMin) + " mm";
+  if (!isIdentityAdjust(M.dimAdj)) t += " · [Ajustado: Z×" + M.dimAdj.scaleZ.toFixed(3) + " Ø×" + M.dimAdj.scaleR.toFixed(3) + "]";
+  if (contourCrossesAxis()) t += " · ⚠ El contorno cruza ambos lados del eje (sección completa): traza solo una mitad desde la línea de centro";
+  else if (contourBelowAxis()) t += " · perfil debajo del eje: se guardará arriba";
+  if (d.diameter < 80 || d.diameter > 900) t += " · ⚠ Ø improbable: revisa la cota o usa Ajustar con medidas reales";
   return t;
 }
 
@@ -497,6 +536,27 @@ function draw() {
       }
       marker(p, "#f97316", "E1");
     }
+    if (M.scalePtsR.length) {
+      const p = toScreen(M.scalePtsR[0]);
+      if (M.scalePtsR.length === 2) {
+        const q = toScreen(M.scalePtsR[1]);
+        ctx.save(); ctx.strokeStyle = "#0ea5e9"; ctx.lineWidth = 2.5;
+        ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(q.x, q.y); ctx.stroke(); ctx.restore();
+        marker(q, "#0ea5e9", "Ø2");
+        if (pxPerMmR()) textLabel("Ø " + f2(knownMmRNum()) + " mm", (p.x + q.x) / 2 + 6, (p.y + q.y) / 2, "#0369a1");
+      }
+      marker(p, "#0ea5e9", "Ø1");
+    }
+    if (M.dimTwoPts.length) {
+      const p = toScreen(M.dimTwoPts[0]);
+      if (M.dimTwoPts.length === 2) {
+        const q = toScreen(M.dimTwoPts[1]);
+        ctx.save(); ctx.strokeStyle = "#a855f7"; ctx.lineWidth = 2.5; ctx.setLineDash([5, 3]);
+        ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(q.x, q.y); ctx.stroke(); ctx.restore();
+        marker(q, "#a855f7", "M2");
+      }
+      marker(p, "#a855f7", "M1");
+    }
     if (M.origin) {
       const o = toScreen(M.origin);
       const { zd, rd } = calibDirs(M);
@@ -613,9 +673,10 @@ let lastTap: { p: IP; t: number } | null = null;
 let spaceDown = false;
 
 function calibrationHit(sp: IP): number {
-  if (M.tool !== "scale" && M.tool !== "origin") return -1;
+  if (M.tool !== "scale" && M.tool !== "scaleR" && M.tool !== "origin") return -1;
   const candidates: { p: IP | null; id: number }[] = [
     { p: M.scalePts[0] || null, id: 0 }, { p: M.scalePts[1] || null, id: 1 }, { p: M.origin, id: 2 },
+    { p: M.scalePtsR[0] || null, id: 3 }, { p: M.scalePtsR[1] || null, id: 4 },
   ];
   let best = -1, bd = 15;
   for (const c of candidates) {
@@ -641,6 +702,26 @@ function tap(sp: IP, shift: boolean) {
         setMsg("Cota marcada. Escribe el valor real (mm)" + (M.origin ? "." : " y toca el origen Z=0, X=0 sobre la línea de centro."));
       }
     } else setMsg("Primer extremo marcado. Toca el otro extremo de la cota.");
+    renderAllLocal(); return;
+  }
+  if (M.tool === "scaleR") {
+    if (M.scalePtsR.length >= 2) M.scalePtsR = [];
+    M.scalePtsR.push(ip);
+    if (M.scalePtsR.length === 2) {
+      if (Math.hypot(M.scalePtsR[1].x - M.scalePtsR[0].x, M.scalePtsR[1].y - M.scalePtsR[0].y) <= 0.5) {
+        M.scalePtsR.pop(); setMsg("Los dos extremos de la cota Ø deben estar separados.", "err");
+      } else {
+        setMsg("Cota Ø marcada. Escribe el Ø real (mm) para calibrar Z y Ø por separado.");
+      }
+    } else setMsg("Primer extremo de la cota Ø marcado. Toca el otro extremo.");
+    renderAllLocal(); return;
+  }
+  if (M.tool === "measure2") {
+    if (M.dimTwoPts.length >= 2) M.dimTwoPts = [];
+    M.dimTwoPts.push(ip);
+    if (M.dimTwoPts.length === 2) {
+      setMsg("2 puntos marcados en la pieza. Escribe la medida real del plano (mm) y pulsa Aplicar medidas.");
+    } else setMsg("Punto 1 marcado. Toca el segundo punto de la cota en el contorno.");
     renderAllLocal(); return;
   }
   if (M.tool === "origin") {
@@ -702,7 +783,7 @@ function setupCanvas() {
     else if (M.tool === "manual") {
       idx = hitPoint(p);
       if (idx >= 0) action = "vertex";
-    } else if (M.tool === "scale" || M.tool === "origin") {
+    } else if (M.tool === "scale" || M.tool === "scaleR" || M.tool === "origin") {
       idx = calibrationHit(p);
       if (idx >= 0) action = "cal";
     }
@@ -750,7 +831,8 @@ function setupCanvas() {
       }
       case "cal": {
         if (down.idx < 2) M.scalePts[down.idx] = ip;
-        else M.origin = ip;
+        else if (down.idx === 2) M.origin = ip;
+        else M.scalePtsR[down.idx - 3] = ip;
         loupe = { at: p, mark: ip };
         updateLive(); break;
       }
@@ -835,7 +917,9 @@ function restoreLast() {
 // ---------------- panel ----------------
 const toolHints: Record<Tool, string> = {
   crop: "Arrastra un recuadro alrededor de la pieza · pellizca para zoom",
-  scale: "Toca los 2 extremos de una cota conocida",
+  scale: "Toca los 2 extremos de una cota horizontal en Z (o cualquier cota conocida)",
+  scaleR: "Toca los 2 extremos de una cota vertical de Ø (diámetro)",
+  measure2: "Toca los 2 extremos de una cota conocida sobre la pieza",
   origin: "Toca el origen Z=0, X=0 en la línea de centro",
   magic: "Toca dentro de la pieza · arrastra para mover",
   wall: "Arrastra una línea para tapar la brecha",
@@ -900,12 +984,24 @@ function panelHtml(): string {
         '<button type="button" class="btn primary im-wide" data-step="2">Siguiente: Calibrar →</button>';
     } else h += '<p class="small muted">El archivo se procesa únicamente en este dispositivo. No se sube a ningún servidor.</p>';
   } else if (M.step === 2) {
+    const diffP = scaleDiffPct();
     h += '<h2>2 · Calibrar 1:1</h2><div class="im-grid2">' +
-      toolButton("scale", "① Marcar cota " + (M.scalePts.length === 2 ? "✓" : M.scalePts.length + "/2")) +
+      toolButton("scale", "① Cota Z (largo) " + (M.scalePts.length === 2 ? "✓" : M.scalePts.length + "/2")) +
       toolButton("origin", "② Origen Z=0, X=0 " + (M.origin ? "✓" : "")) + "</div>" +
-      '<label class="im-field"><span>Valor real (mm)</span><input type="text" inputmode="decimal" autocomplete="off" id="imMm" placeholder="ej. 235" value="' + esc(M.knownMm) + '"></label>' +
-      '<label class="chk"><input type="checkbox" id="imHalfDia" ' + (M.halfDia ? "checked" : "") + '> La cota es un Ø medido del centro al borde (media sección)</label>' +
-      '<p class="small muted">Si marcas la cota desde la línea de centro hasta el borde y el plano dice Ø (diámetro), activa esta casilla: ese tramo mide la mitad del Ø.</p>' +
+      '<label class="im-field"><span>Valor cota 1 (mm)</span><input type="text" inputmode="decimal" autocomplete="off" id="imMm" placeholder="ej. 259.6" value="' + esc(M.knownMm) + '"></label>' +
+      '<label class="chk"><input type="checkbox" id="imHalfDia" ' + (M.halfDia ? "checked" : "") + '> Cota 1 es Ø medido del centro al borde (media sección)</label>' +
+      (scale1DiagonalWarn() ? '<div class="msg err small" style="margin:4px 0">⚠ Cota 1 está en diagonal (>20° del eje). Para mayor precisión marca una cota horizontal en Z o vertical en Ø.</div>' : "") +
+      '<div class="im-cal2-box">' +
+        '<div class="small"><b>2.ª cota independiente en Ø (opcional)</b></div>' +
+        '<div class="im-grid2">' +
+          toolButton("scaleR", "📏 Cota Ø " + (M.scalePtsR.length === 2 ? "✓" : M.scalePtsR.length + "/2")) +
+          (M.scalePtsR.length ? '<button type="button" class="btn small" id="imClearR">✕ Quitar Ø</button>' : '<span></span>') +
+        '</div>' +
+        '<label class="im-field"><span>Valor Ø real (mm)</span><input type="text" inputmode="decimal" autocomplete="off" id="imMmR" placeholder="ej. 504" value="' + esc(M.knownMmR) + '"></label>' +
+        '<label class="chk"><input type="checkbox" id="imHalfDiaR" ' + (M.halfDiaR ? "checked" : "") + '> Media sección (medido del centro al borde = Ø/2)</label>' +
+        (diffP !== null && diffP > 1 ? '<div class="msg err small" style="margin-top:4px">⚠ Escala Z y Ø difieren <b>' + diffP.toFixed(1) + '%</b> — se aplicarán por separado. Revisa si marcaste media sección.</div>' : '') +
+        (diffP !== null && diffP <= 1 ? '<div class="small muted" style="margin-top:4px">✓ Escalas Z y Ø consistentes (diferencia ' + diffP.toFixed(2) + '%).</div>' : '') +
+      '</div>' +
       '<div class="small" id="imScaleInfo">' + scaleInfo() + "</div>" +
       orientationButtons() +
       '<p class="small muted"><b class="im-green">+Z verde</b> · <b class="im-blue">+Ø azul</b> · giro ' + M.rot * 90 + '°. Arrastra un marcador para ajustar su posición con la lupa.</p>' +
@@ -940,8 +1036,41 @@ function panelHtml(): string {
     h += '<div class="im-summary" id="imSummary">' + esc(summary()) + "</div>" +
       '<button type="button" class="btn primary im-wide" data-step="4" ' + (M.pts.length >= 2 && calib() ? "" : "disabled") + ">Siguiente: Guardar DXF →</button>";
   } else {
+    const d4 = dimensions();
+    const tL4 = parseMm(M.dimTargetL), tMax4 = parseMm(M.dimTargetDMax), tMin4 = parseMm(M.dimTargetDMin);
+    const w4 = diffDimsWarning({ zMin: d4.zMin, zMax: d4.zMax, length: d4.length, diaMin: d4.diaMin, diaMax: d4.diameter }, tL4, tMax4, tMin4);
+    let twoInfo = "";
+    if (M.dimTwoPts.length === 2 && calib()) {
+      const qa = ptZR({ img: M.dimTwoPts[0] }), qb = ptZR({ img: M.dimTwoPts[1] });
+      if (qa && qb) {
+        const up = contourBelowAxis() ? -1 : 1;
+        const [aAdj, bAdj] = applyDimAdjust([{ z: qa.z, r: up * qa.r }, { z: qb.z, r: up * qb.r }], M.dimAdj);
+        twoInfo = "Medido: ΔZ=" + Math.abs(bAdj.z - aAdj.z).toFixed(2) + " · ΔØ=" + (2 * Math.abs(bAdj.r - aAdj.r)).toFixed(2) + " mm";
+      }
+    }
     h += '<h2>4 · Guardar DXF 1:1</h2>' + pieceSelector() +
       '<div class="im-summary" id="imSummary">' + esc(summary()) + "</div>" +
+      '<div class="im-realdims">' +
+        '<div class="small"><b>📐 Ajustar con medidas reales (antes de guardar)</b></div>' +
+        '<div class="small muted">Actual: L = <b>' + f2(d4.length) + '</b> mm · Ø máx = <b>' + f2(d4.diameter) + '</b> mm · Ø mín = <b>' + f2(d4.diaMin) + '</b> mm</div>' +
+        '<div class="im-grid2">' +
+          '<label class="im-field"><span>Largo total Z (mm)</span><input type="text" inputmode="decimal" id="imDimL" placeholder="' + f2(d4.length) + '" value="' + esc(M.dimTargetL) + '"></label>' +
+          '<label class="im-field"><span>Ø máximo (mm)</span><input type="text" inputmode="decimal" id="imDimDMax" placeholder="' + f2(d4.diameter) + '" value="' + esc(M.dimTargetDMax) + '"></label>' +
+        '</div>' +
+        '<label class="im-field"><span>2.º Ø / Ø mínimo (mm, opcional)</span><input type="text" inputmode="decimal" id="imDimDMin" placeholder="ej. 40.2" value="' + esc(M.dimTargetDMin) + '"></label>' +
+        '<div class="im-grid2" style="margin-top:4px">' +
+          toolButton("measure2", "📏 Medir 2 puntos " + (M.dimTwoPts.length === 2 ? "✓" : M.dimTwoPts.length + "/2")) +
+          '<select id="imDimAxis" class="sel" aria-label="Eje de la cota"><option value="z" ' + (M.dimTwoAxis === "z" ? "selected" : "") + '>Cota en Z</option><option value="dia" ' + (M.dimTwoAxis === "dia" ? "selected" : "") + '>Cota en Ø</option><option value="both" ' + (M.dimTwoAxis === "both" ? "selected" : "") + '>Ambos (Z y Ø)</option></select>' +
+        '</div>' +
+        (twoInfo ? '<div class="small muted">' + esc(twoInfo) + '</div>' : '') +
+        (M.dimTwoPts.length === 2 ? '<label class="im-field"><span>Medida real 2 puntos (mm)</span><input type="text" inputmode="decimal" id="imDimTwoMm" placeholder="mm del plano" value="' + esc(M.dimTwoMm) + '"></label>' : '') +
+        (w4 ? '<div class="msg err small" style="margin:4px 0">' + esc(w4) + '</div>' : '') +
+        (M.dimStatus ? '<div class="small" style="color:#15803d;margin:4px 0">' + esc(M.dimStatus) + '</div>' : '') +
+        '<div class="im-grid2" style="margin-top:6px">' +
+          '<button type="button" class="btn primary small" id="imDimApply">✓ Aplicar medidas</button>' +
+          '<button type="button" class="btn small" id="imDimReset" ' + (isIdentityAdjust(M.dimAdj) ? "disabled" : "") + '>↺ Restablecer</button>' +
+        '</div>' +
+      '</div>' +
       check("imCad", "Ver solo contorno limpio (CAD)", M.cadOnly) +
       '<p class="small muted">DXF R12 (AC1009) · X = Z mm · Y = Ø mm. Compatible con Variforma FEM PC, Variforma Forge y Studio v2.</p>' +
       '<button type="button" class="btn primary im-wide" id="imSave" ' + (contourZR().length >= 2 && calib() ? "" : "disabled") + '>💾 Guardar DXF 1:1</button>' +
@@ -1050,7 +1179,7 @@ function bindPanel(panel: HTMLElement) {
     const old = pdf; pdf = null; void destroyPdf(old);
     releaseCanvas(M.work); releaseCanvas(M.full);
     M.work = null; M.full = null; M.gray = null; M.imgName = ""; cache = null;
-    M.scalePts = []; M.origin = null; M.knownMm = ""; M.strokes = []; M.undo = [];
+    M.scalePts = []; M.scalePtsR = []; M.origin = null; M.knownMm = ""; M.knownMmR = ""; M.dimAdj = { ...IDENTITY_ADJUST }; M.dimTargetL = ""; M.dimTargetDMax = ""; M.dimTargetDMin = ""; M.dimTwoPts = []; M.dimTwoMm = ""; M.dimStatus = ""; M.strokes = []; M.undo = [];
     clearTrace(); M.step = 1; M.tool = "pan"; M.cadOnly = false; setMsg("");
     renderAllLocal();
   });
@@ -1064,6 +1193,50 @@ function bindPanel(panel: HTMLElement) {
   if (half) half.onchange = () => { M.halfDia = half.checked; updateLive(); scheduleDraw(); renderAllLocal(); };
   const mm = $<HTMLInputElement>("imMm");
   if (mm) mm.oninput = () => { M.knownMm = mm.value; updateLive(); scheduleDraw(); };
+  const halfR = $<HTMLInputElement>("imHalfDiaR");
+  if (halfR) halfR.onchange = () => { M.halfDiaR = halfR.checked; updateLive(); scheduleDraw(); renderAllLocal(); };
+  const mmR = $<HTMLInputElement>("imMmR");
+  if (mmR) mmR.oninput = () => { M.knownMmR = mmR.value; updateLive(); scheduleDraw(); };
+  on("imClearR", () => { M.scalePtsR = []; M.knownMmR = ""; if (M.tool === "scaleR") M.tool = "scale"; renderAllLocal(); });
+  const dL = $<HTMLInputElement>("imDimL"); if (dL) dL.oninput = () => { M.dimTargetL = dL.value; };
+  const dMax = $<HTMLInputElement>("imDimDMax"); if (dMax) dMax.oninput = () => { M.dimTargetDMax = dMax.value; };
+  const dMin = $<HTMLInputElement>("imDimDMin"); if (dMin) dMin.oninput = () => { M.dimTargetDMin = dMin.value; };
+  const dTwo = $<HTMLInputElement>("imDimTwoMm"); if (dTwo) dTwo.oninput = () => { M.dimTwoMm = dTwo.value; };
+  const dAxis = $<HTMLSelectElement>("imDimAxis"); if (dAxis) dAxis.onchange = () => { M.dimTwoAxis = dAxis.value as "z" | "dia" | "both"; };
+  on("imDimApply", () => {
+    const cur = measureZR(contourZR());
+    let twoPt;
+    const tTwo = parseMm(M.dimTwoMm);
+    if (M.dimTwoPts.length === 2 && tTwo && calib()) {
+      const qa = ptZR({ img: M.dimTwoPts[0] }), qb = ptZR({ img: M.dimTwoPts[1] });
+      if (qa && qb) {
+        const up = contourBelowAxis() ? -1 : 1;
+        const [aAdj, bAdj] = applyDimAdjust([{ z: qa.z, r: up * qa.r }, { z: qb.z, r: up * qb.r }], M.dimAdj);
+        twoPt = { a: aAdj, b: bAdj, realMm: tTwo, axis: M.dimTwoAxis };
+      }
+    }
+    const res = computeDimAdjust({
+      prev: M.dimAdj, current: cur,
+      targetLength: parseMm(M.dimTargetL),
+      targetDiaMax: parseMm(M.dimTargetDMax),
+      targetDiaMin: parseMm(M.dimTargetDMin),
+      twoPt,
+    });
+    if (!res.ok) { setMsg(res.summary, "err"); renderAllLocal(); return; }
+    M.dimAdj = res.adj;
+    M.dimStatus = res.summary + (res.warning ? " " + res.warning : "");
+    M.dimTwoPts = []; M.dimTwoMm = "";
+    if (M.tool === "measure2") M.tool = "pan";
+    setMsg(M.dimStatus);
+    renderAllLocal();
+  });
+  on("imDimReset", () => {
+    M.dimAdj = { ...IDENTITY_ADJUST };
+    M.dimStatus = "Medidas restablecidas a la calibración original.";
+    M.dimTwoPts = []; M.dimTwoMm = "";
+    setMsg(M.dimStatus);
+    renderAllLocal();
+  });
   const orient = (fn: () => void) => { fn(); renderAllLocal(); };
   on("imRot", () => orient(() => { M.rot = (M.rot + 1) % 4; }));
   on("imFlipZ", () => orient(() => { M.flipZ = !M.flipZ; }));

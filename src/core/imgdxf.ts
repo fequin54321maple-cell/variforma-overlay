@@ -5,11 +5,12 @@ export interface IP { x: number; y: number }
 export interface ZR { z: number; r: number }
 
 export interface Calib {
-  pxPerMm: number;
-  origin: IP;     // punto sobre la línea de centro donde Z = 0
-  rot: number;    // 0..3 cuartos de vuelta (0: +Z a la derecha, +r hacia arriba en la imagen)
-  flipZ: boolean; // invierte el sentido de +Z
-  flipR: boolean; // invierte el lado del eje donde está el perfil (+r)
+  pxPerMm: number;      // escala axial Z (y radial si no hay 2.ª cota en Ø)
+  pxPerMmR?: number;    // escala radial Ø independiente (2.ª cota opcional)
+  origin: IP;           // punto sobre la línea de centro donde Z = 0
+  rot: number;          // 0..3 cuartos de vuelta (0: +Z a la derecha, +r hacia arriba en la imagen)
+  flipZ: boolean;       // invierte el sentido de +Z
+  flipR: boolean;       // invierte el lado del eje donde está el perfil (+r)
 }
 
 /** Dirección en la imagen (vector unitario) de +Z y de +r según rotación e inversiones. */
@@ -26,13 +27,17 @@ export function calibDirs(c: Pick<Calib, "rot" | "flipZ" | "flipR">): { zd: IP; 
 
 export function imgToZR(p: IP, c: Calib): ZR {
   const { zd, rd } = calibDirs(c);
+  const kz = c.pxPerMm;
+  const kr = c.pxPerMmR && c.pxPerMmR > 0 ? c.pxPerMmR : c.pxPerMm;
   const dx = p.x - c.origin.x, dy = p.y - c.origin.y;
-  return { z: (dx * zd.x + dy * zd.y) / c.pxPerMm, r: (dx * rd.x + dy * rd.y) / c.pxPerMm };
+  return { z: (dx * zd.x + dy * zd.y) / kz, r: (dx * rd.x + dy * rd.y) / kr };
 }
 
 export function zrToImg(q: ZR, c: Calib): IP {
   const { zd, rd } = calibDirs(c);
-  const a = q.z * c.pxPerMm, b = q.r * c.pxPerMm;
+  const kz = c.pxPerMm;
+  const kr = c.pxPerMmR && c.pxPerMmR > 0 ? c.pxPerMmR : c.pxPerMm;
+  const a = q.z * kz, b = q.r * kr;
   return { x: c.origin.x + a * zd.x + b * rd.x, y: c.origin.y + a * zd.y + b * rd.y };
 }
 
@@ -40,6 +45,21 @@ export function pxPerMmFrom(a: IP, b: IP, mm: number): number | null {
   const d = Math.hypot(b.x - a.x, b.y - a.y);
   if (!(mm > 0) || !(d > 0.5)) return null;
   return d / mm;
+}
+
+/** Proyección de la cota sobre un eje unitario (evita error por toque ligeramente diagonal). */
+export function pxPerMmAxis(a: IP, b: IP, mm: number, dir: IP): number | null {
+  const d = Math.abs((b.x - a.x) * dir.x + (b.y - a.y) * dir.y);
+  if (!(mm > 0) || !(d > 0.5)) return null;
+  return d / mm;
+}
+
+/** true si el segmento a→b está a menos de 20° del eje dado. */
+export function isNearlyAxis(a: IP, b: IP, dir: IP): boolean {
+  const len = Math.hypot(b.x - a.x, b.y - a.y);
+  if (len <= 0.5) return false;
+  const proj = Math.abs((b.x - a.x) * dir.x + (b.y - a.y) * dir.y);
+  return proj / len >= Math.cos((20 * Math.PI) / 180);
 }
 
 export interface Gray { w: number; h: number; g: Uint8Array }
