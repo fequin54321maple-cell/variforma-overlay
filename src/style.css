@@ -90,8 +90,9 @@ input#imMm { width: 100px; background: #0b1426; border: 1px solid var(--line); b
 .ac-alert { background: rgba(251,146,60,.14); border: 1px solid #fb923c; border-radius: 8px; padding: 8px; margin: 6px 0; font-size: 13px; }
 .ac-guide { margin-top: 8px; }
 .ac-guide summary { cursor: pointer; }
-.ac-hud { position: absolute; left: 8px; right: 8px; top: 8px; z-index: 5; background: rgba(15,23,42,.92); border: 1px solid #fb923c; border-radius: 10px; padding: 8px; color: #f8fafc; font-size: 13px; }
+.ac-hud { background: rgba(15,23,42,.96); border-bottom: 2px solid #fb923c; padding: 8px 10px; color: #f8fafc; font-size: 13px; }
+.ac-hud[hidden] { display: none; }
 .ac-hud-btns { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; align-items: center; }
 canvas.ac-drag { cursor: grab; touch-action: none; }
 canvas.ac-tap { cursor: crosshair; touch-action: none; }
-#btnAcDrag.on, #btnAcTwo.on { outline: 2px solid #fb923c; }
+#btnAcDrag.on, #btnAcTwo.on, #btnOvDimTwo.on { outline: 2px solid #fb923c; }

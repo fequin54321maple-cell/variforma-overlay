@@ -711,6 +711,7 @@ function tap(sp: IP, shift: boolean) {
       if (Math.hypot(M.scalePtsR[1].x - M.scalePtsR[0].x, M.scalePtsR[1].y - M.scalePtsR[0].y) <= 0.5) {
         M.scalePtsR.pop(); setMsg("Los dos extremos de la cota Ø deben estar separados.", "err");
       } else {
+        M.tool = M.origin ? "pan" : "origin";
         setMsg("Cota Ø marcada. Escribe el Ø real (mm) para calibrar Z y Ø por separado.");
       }
     } else setMsg("Primer extremo de la cota Ø marcado. Toca el otro extremo.");
@@ -720,6 +721,7 @@ function tap(sp: IP, shift: boolean) {
     if (M.dimTwoPts.length >= 2) M.dimTwoPts = [];
     M.dimTwoPts.push(ip);
     if (M.dimTwoPts.length === 2) {
+      M.tool = "pan";
       setMsg("2 puntos marcados en la pieza. Escribe la medida real del plano (mm) y pulsa Aplicar medidas.");
     } else setMsg("Punto 1 marcado. Toca el segundo punto de la cota en el contorno.");
     renderAllLocal(); return;
@@ -845,6 +847,7 @@ function setupCanvas() {
   });
 
   const end = (e: PointerEvent) => {
+    try { canvas.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
     if (!pointers.has(e.pointerId)) return;
     pointers.delete(e.pointerId);
     if (pointers.size < 2) { pinchDist = 0; pinchMid = null; }
@@ -1103,6 +1106,12 @@ function updateLive() {
 
 function setTool(t: Tool) {
   if (!M.full) return;
+  if (M.tool === t && (t === "scaleR" || t === "measure2" || t === "wall" || t === "erase")) {
+    M.tool = "pan";
+    preview = null; loupe = null; lastTap = null;
+    setMsg(toolHints.pan);
+    renderAllLocal(); return;
+  }
   const wasCrop = M.tool === "crop";
   M.tool = t;
   preview = null; loupe = null; lastTap = null;
@@ -1111,10 +1120,13 @@ function setTool(t: Tool) {
     if (!wasCrop) M.view.fitted = false;
   } else {
     if (wasCrop) M.view.fitted = false;
-    if (t === "scale" || t === "origin") M.step = 2;
+    if (t === "scale" || t === "scaleR" || t === "origin") M.step = 2;
     else if (t === "magic" || t === "wall" || t === "erase" || t === "manual") M.step = 3;
+    else if (t === "measure2") M.step = 4;
   }
   if (t === "scale") M.scalePts = [];
+  if (t === "scaleR") M.scalePtsR = [];
+  if (t === "measure2") M.dimTwoPts = [];
   if (t !== "magic") M.addZone = false;
   setMsg(toolHints[t]);
   renderAllLocal();
@@ -1332,12 +1344,10 @@ function renderAllLocal() {
   if (quick) {
     let q = "";
     if (M.full) {
-      if (M.tool === "crop") q = '<button type="button" class="btn small" id="imQuickFull">Usar imagen completa</button>';
-      else {
-        q = '<button type="button" class="btn small ' + (M.tool === "pan" ? "on" : "") + '" id="imQuickPan" aria-label="Mover vista">✋ Mover</button>';
-        if (M.step === 3) {
-          q += '<button type="button" class="btn small ' + (M.tool === "magic" ? "on" : "") + '" id="imQuickMagic" aria-label="Varita Mágica">🪄 Varita</button>';
-        }
+      q = '<button type="button" class="btn small ' + (M.tool === "pan" ? "on" : "") + '" id="imQuickPan" aria-label="Mover vista">✋ Mover</button>';
+      if (M.tool === "crop") q += '<button type="button" class="btn small" id="imQuickFull">Imagen completa</button>';
+      else if (M.step === 3) {
+        q += '<button type="button" class="btn small ' + (M.tool === "magic" ? "on" : "") + '" id="imQuickMagic" aria-label="Varita Mágica">🪄 Varita</button>';
       }
     }
     quick.innerHTML = q;

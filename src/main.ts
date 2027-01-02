@@ -389,6 +389,11 @@ function acomodarOverlay() {
   recompute(false); view.fitted = false; renderAll();
 }
 
+function nudgeOverlayLive(dz: number, dr: number) {
+  S.dzFine = r2(S.dzFine + dz);
+  if (dr) { S.dr = r2(S.dr + dr); rebuildProfile(); }
+  recompute(false); draw(); updateReadout(); updateOvHud();
+}
 function nudgeOverlay(dz: number, dr: number) {
   S.dzFine = r2(S.dzFine + dz);
   if (dr) { S.dr = r2(S.dr + dr); rebuildProfile(); }
@@ -401,10 +406,25 @@ function updateOvHud() {
   if (!ovHud || !ovMode) return;
   const t = ovHud.querySelector(".ac-hud-title"); if (!t) return;
   const pos = "ΔZ " + sg(dzTotal()) + " · ΔR " + sg(S.dr);
-  t.textContent = ovMode.kind === "drag" ? "✋ Arrastra el perfil: " + pos : ovMode.kind === "measure" ? (ovMode.step === 1 ? "📏 Medir 1/2: toca el primer extremo de la cota en la pieza" : "📏 Medir 2/2: toca el segundo extremo de la cota en la pieza") : ovMode.step === 1 ? "📍 Paso 1/2: toca un punto de referencia en el perfil" : "📍 Paso 2/2: ahora toca dónde debe quedar en la trayectoria";
+  t.textContent = ovMode.kind === "drag"
+    ? "✋ Modo mover pieza activo (" + pos + ") · 2 dedos = zoom"
+    : ovMode.kind === "measure"
+      ? (ovMode.step === 1 ? "📏 Medir 1/2: toca el primer punto de la cota (arrastra para mover vista, 2 dedos = zoom)" : "📏 Medir 2/2: toca el segundo punto de la cota")
+      : ovMode.step === 1
+        ? "📍 Paso 1/2: toca un punto en el perfil (arrastra para mover vista, 2 dedos = zoom)"
+        : "📍 Paso 2/2: toca dónde debe quedar en la trayectoria";
+}
+function mountOvHud() {
+  if (!canvas || !canvas.isConnected) return;
+  if (!ovHud) { ovHud = document.createElement("div"); ovHud.className = "ac-hud"; ovHud.id = "acHud"; }
+  const parent = canvas.parentElement || document.body;
+  if (ovHud.parentElement !== parent || ovHud.nextSibling !== canvas) {
+    parent.insertBefore(ovHud, canvas);
+  }
 }
 function stopOvMode() {
-  ovMode = null; canvas.classList.remove("ac-drag", "ac-tap");
+  ovMode = null;
+  if (canvas) canvas.classList.remove("ac-drag", "ac-tap");
   if (ovHud) ovHud.hidden = true;
   for (const id of ["btnAcDrag", "btnAcTwo", "btnOvDimTwo"]) { const b = document.getElementById(id); if (b) { b.classList.remove("on"); b.setAttribute("aria-pressed", "false"); } }
 }
@@ -415,18 +435,17 @@ function startOvMode(kind: "drag" | "two" | "measure") {
   canvas.classList.add(kind === "drag" ? "ac-drag" : "ac-tap");
   const btnId = kind === "drag" ? "btnAcDrag" : kind === "measure" ? "btnOvDimTwo" : "btnAcTwo";
   const b = document.getElementById(btnId); if (b) { b.classList.add("on"); b.setAttribute("aria-pressed", "true"); }
-  if (!ovHud || !ovHud.isConnected) {
-    ovHud = document.createElement("div"); ovHud.className = "ac-hud"; ovHud.id = "acHud";
-    (canvas.parentElement || document.body).appendChild(ovHud);
-  }
+  mountOvHud();
+  if (!ovHud) return;
   ovHud.innerHTML = '<div class="ac-hud-title"></div><div class="ac-hud-btns">' +
-    (kind === "drag" ? '<label class="chk"><input type="checkbox" id="acHudLockX" /> Solo Z (bloquear X)</label>' : '<label class="chk"><input type="checkbox" id="acHudIncX" /> También mover X</label>') +
-    '<button type="button" class="btn small" id="acHudFlipZ">↔ Invertir Z</button>' +
-    '<button type="button" class="btn small" id="acHudDone">' + (kind === "drag" ? "✓ Listo" : "Cancelar") + "</button></div>";
+    (kind === "drag" ? '<label class="chk"><input type="checkbox" id="acHudLockX" /> Solo Z (bloquear X)</label>' : kind === "two" ? '<label class="chk"><input type="checkbox" id="acHudIncX" /> También mover X</label>' : "") +
+    (kind === "measure" ? "" : '<button type="button" class="btn small" id="acHudFlipZ">↔ Invertir Z</button>') +
+    '<button type="button" class="btn small primary" id="acHudDone">' + (kind === "drag" ? "✓ Listo" : "✕ Salir") + "</button></div>";
   ovHud.hidden = false;
   const lock = ovHud.querySelector<HTMLInputElement>("#acHudLockX"); if (lock) lock.onchange = () => { if (ovMode) ovMode.lockX = lock.checked; };
   const inc = ovHud.querySelector<HTMLInputElement>("#acHudIncX"); if (inc) inc.onchange = () => { if (ovMode) ovMode.includeX = inc.checked; };
-  ovHud.querySelector<HTMLButtonElement>("#acHudFlipZ")!.onclick = () => { S.flip = !S.flip; recompute(false); renderAll(); updateOvHud(); };
+  const flipBtn = ovHud.querySelector<HTMLButtonElement>("#acHudFlipZ");
+  if (flipBtn) flipBtn.onclick = () => { S.flip = !S.flip; recompute(false); renderAll(); updateOvHud(); };
   ovHud.querySelector<HTMLButtonElement>("#acHudDone")!.onclick = () => stopOvMode();
   updateOvHud();
 }
@@ -689,76 +708,131 @@ function cursorReadout(): string {
 // ---------------- interacción canvas ----------------
 const pointers = new Map<number, { x: number; y: number }>();
 let pinchDist = 0;
+let pinchMid: { x: number; y: number } | null = null;
+let lastCanvasW = 0;
+let lastCanvasH = 0;
 function setupCanvas() {
+  pointers.clear(); pinchDist = 0; pinchMid = null;
+  lastCanvasW = canvas.clientWidth; lastCanvasH = canvas.clientHeight;
   const pos = (e: PointerEvent | WheelEvent) => { const r = canvas.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
   let ovDragPrev: { z: number; r: number } | null = null;
-  let ovTap: { x: number; y: number; moved: number } | null = null;
+  let ovDragDirty = false;
+  let ovTap: { x: number; y: number; clientX: number; clientY: number; moved: boolean } | null = null;
+  let multiTouch = false;
+
   canvas.addEventListener("pointerdown", (e) => {
-    if (ovMode) {
-      e.preventDefault(); e.stopPropagation();
-      try { canvas.setPointerCapture(e.pointerId); } catch { /* */ }
-      if (ovMode.kind === "drag") ovDragPrev = { z: invX(pos(e).x), r: invY(pos(e).y) };
-      else ovTap = { x: e.clientX, y: e.clientY, moved: 0 };
+    e.preventDefault();
+    try { canvas.setPointerCapture(e.pointerId); } catch { /* */ }
+    const p = pos(e);
+    pointers.set(e.pointerId, p);
+    if (pointers.size >= 2) {
+      const [a, b] = [...pointers.values()];
+      pinchDist = Math.hypot(a.x - b.x, a.y - b.y);
+      pinchMid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+      multiTouch = true;
+      ovDragPrev = null;
+      ovTap = null;
       return;
     }
-    canvas.setPointerCapture(e.pointerId); pointers.set(e.pointerId, pos(e)); if (pointers.size === 2) { const [a, b] = [...pointers.values()]; pinchDist = Math.hypot(a.x - b.x, a.y - b.y); } });
+    multiTouch = false;
+    if (ovMode) {
+      if (ovMode.kind === "drag") { ovDragPrev = { z: invX(p.x), r: invY(p.y) }; ovDragDirty = false; }
+      else ovTap = { x: p.x, y: p.y, clientX: e.clientX, clientY: e.clientY, moved: false };
+    }
+  });
+
   canvas.addEventListener("pointermove", (e) => {
     const p = pos(e);
-    if (ovMode) {
-      if (ovMode.kind === "drag" && ovDragPrev) {
-        const w = { z: invX(p.x), r: invY(p.y) };
-        nudgeOverlay(w.z - ovDragPrev.z, ovMode.lockX ? 0 : w.r - ovDragPrev.r);
-        ovDragPrev = w;
-      } else if ((ovMode.kind === "two" || ovMode.kind === "measure") && ovTap) ovTap.moved = Math.max(ovTap.moved, Math.hypot(e.clientX - ovTap.x, e.clientY - ovTap.y));
-      return;
-    }
     if (pointers.has(e.pointerId)) {
       const prev = pointers.get(e.pointerId)!;
-      if (pointers.size === 1) {
-        if (e.shiftKey && S.photo) { S.photo.dx += p.x - prev.x; S.photo.dy += p.y - prev.y; }
-        else { view.ox += p.x - prev.x; view.oy += p.y - prev.y; }
-      }
       pointers.set(e.pointerId, p);
-      if (pointers.size === 2) {
+      if (pointers.size >= 2) {
         const [a, b] = [...pointers.values()];
         const d = Math.hypot(a.x - b.x, a.y - b.y);
-        if (pinchDist > 0) zoomAt((a.x + b.x) / 2, (a.y + b.y) / 2, d / pinchDist);
-        pinchDist = d;
+        const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+        if (pinchDist > 0) zoomAt(mid.x, mid.y, d / pinchDist);
+        if (pinchMid) { view.ox += mid.x - pinchMid.x; view.oy += mid.y - pinchMid.y; }
+        pinchDist = d; pinchMid = mid;
+        draw(); updateReadout();
+        return;
+      }
+      if (multiTouch) return;
+      if (ovMode) {
+        if (ovMode.kind === "drag" && ovDragPrev) {
+          const w = { z: invX(p.x), r: invY(p.y) };
+          nudgeOverlayLive(w.z - ovDragPrev.z, ovMode.lockX ? 0 : w.r - ovDragPrev.r);
+          ovDragPrev = w;
+          ovDragDirty = true;
+          return;
+        }
+        if ((ovMode.kind === "two" || ovMode.kind === "measure") && ovTap) {
+          const thresh = e.pointerType === "touch" ? 9 : 5;
+          if (!ovTap.moved && Math.hypot(e.clientX - ovTap.clientX, e.clientY - ovTap.clientY) > thresh) ovTap.moved = true;
+          if (ovTap.moved) {
+            view.ox += p.x - prev.x; view.oy += p.y - prev.y;
+            S.cursor = { z: invX(p.x), r: invY(p.y) };
+            draw(); updateReadout();
+          }
+          return;
+        }
+      } else {
+        if (e.shiftKey && S.photo) { S.photo.dx += p.x - prev.x; S.photo.dy += p.y - prev.y; }
+        else { view.ox += p.x - prev.x; view.oy += p.y - prev.y; }
       }
     }
     S.cursor = { z: invX(p.x), r: invY(p.y) };
     draw(); updateReadout();
   });
+
   const end = (e: PointerEvent) => {
-    pointers.delete(e.pointerId); pinchDist = 0;
-    if (ovMode && ovMode.kind === "drag") ovDragPrev = null;
-    if (ovMode && ovMode.kind === "measure" && ovTap && ovTap.moved < 8) {
-      const rect = canvas.getBoundingClientRect();
-      const w = { z: invX(ovTap.x - rect.left), r: invY(ovTap.y - rect.top) };
-      if (ovMode.step === 1) { ovMode.p1 = w; ovMode.step = 2; S.dimTwoPts = [w]; updateOvHud(); }
+    try { canvas.releasePointerCapture(e.pointerId); } catch { /* */ }
+    pointers.delete(e.pointerId);
+    if (pointers.size < 2) { pinchDist = 0; pinchMid = null; }
+    if (multiTouch) {
+      if (pointers.size === 0) { multiTouch = false; ovDragPrev = null; ovTap = null; }
+      return;
+    }
+    if (e.type === "pointercancel") {
+      ovDragPrev = null; ovTap = null;
+      if (ovDragDirty) { ovDragDirty = false; renderAll(); }
+      return;
+    }
+    if (ovMode && ovMode.kind === "drag") {
+      ovDragPrev = null;
+      if (ovDragDirty) { ovDragDirty = false; renderAll(); }
+      return;
+    }
+    if (ovMode && ovMode.kind === "measure" && ovTap && !ovTap.moved) {
+      const w = { z: invX(ovTap.x), r: invY(ovTap.y) };
+      if (ovMode.step === 1) { ovMode.p1 = w; ovMode.step = 2; S.dimTwoPts = [w]; updateOvHud(); draw(); }
       else if (ovMode.p1) { S.dimTwoPts = [ovMode.p1, w]; stopOvMode(); renderAll(); }
-    } else if (ovMode && ovMode.kind === "two" && ovTap && ovTap.moved < 8) {
-      const rect = canvas.getBoundingClientRect();
-      const w = { z: invX(ovTap.x - rect.left), r: invY(ovTap.y - rect.top) };
-      if (ovMode.step === 1) { ovMode.p1 = w; ovMode.step = 2; }
+    } else if (ovMode && ovMode.kind === "two" && ovTap && !ovTap.moved) {
+      const w = { z: invX(ovTap.x), r: invY(ovTap.y) };
+      if (ovMode.step === 1) { ovMode.p1 = w; ovMode.step = 2; updateOvHud(); draw(); }
       else if (ovMode.p1) {
-        nudgeOverlay(w.z - ovMode.p1.z, ovMode.includeX ? w.r - ovMode.p1.r : 0);
-        ovMode.step = 1; ovMode.p1 = null;
+        const dz = w.z - ovMode.p1.z, dr = ovMode.includeX ? w.r - ovMode.p1.r : 0;
+        stopOvMode();
+        nudgeOverlay(dz, dr);
       }
-      updateOvHud();
     }
     ovTap = null;
   };
-  canvas.addEventListener("pointerup", end); canvas.addEventListener("pointercancel", end);
+  canvas.addEventListener("pointerup", end);
+  canvas.addEventListener("pointercancel", end);
   canvas.addEventListener("pointerleave", () => { S.cursor = null; draw(); updateReadout(); });
+  for (const type of ["touchstart", "touchmove", "touchend"] as const) {
+    canvas.addEventListener(type, (e) => { if (e.cancelable) e.preventDefault(); }, { passive: false });
+  }
   canvas.addEventListener("wheel", (e) => { e.preventDefault(); const p = pos(e); zoomAt(p.x, p.y, Math.exp(-e.deltaY * 0.0015)); draw(); }, { passive: false });
   canvas.addEventListener("dblclick", () => { fitView(); draw(); });
 }
 function zoomAt(x: number, y: number, k: number) {
   k = Math.max(0.2, Math.min(5, k));
-  const z = invX(x), r = invY(y);
-  view.scale *= k;
-  view.ox = x - z * view.scale; view.oy = y + r * view.scale;
+  const ns = Math.max(0.05, Math.min(200, view.scale * k));
+  const kk = ns / view.scale;
+  view.ox = x - (x - view.ox) * kk;
+  view.oy = y - (y - view.oy) * kk;
+  view.scale = ns;
 }
 
 // ---------------- carga de archivos ----------------
@@ -918,7 +992,7 @@ function modeTabs(): string {
 }
 function bindModeTabs() {
   const a = document.getElementById("modeOverlay"); if (a) a.onclick = () => { if (appMode !== "overlay") { appMode = "overlay"; renderAll(); } };
-  const b = document.getElementById("modeImg"); if (b) b.onclick = () => { if (appMode !== "img") { appMode = "img"; renderAll(); } };
+  const b = document.getElementById("modeImg"); if (b) b.onclick = () => { if (appMode !== "img") { stopOvMode(); appMode = "img"; renderAll(); } };
 }
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]!));
 const fmt = (v: number | null | undefined, d = 2) => (v == null || !Number.isFinite(v) ? "—" : v.toFixed(d));
@@ -1135,14 +1209,29 @@ function bindUI() {
     $("phDel").onclick = () => { S.photo = null; renderAll(); };
     document.querySelectorAll<HTMLButtonElement>("[data-mv]").forEach((b) => b.onclick = () => { const m = b.dataset.mv!; const d = m.endsWith("+") ? 10 : -10; if (m.startsWith("dx")) S.photo!.dx += d; else S.photo!.dy += d; draw(); });
   }
-  // arrastrar y soltar
-  const lay = $("layout");
-  window.addEventListener("dragover", (e) => { e.preventDefault(); lay.classList.add("drop-hint"); });
-  window.addEventListener("dragleave", () => lay.classList.remove("drop-hint"));
-  window.addEventListener("drop", (e) => { e.preventDefault(); lay.classList.remove("drop-hint"); if (e.dataTransfer?.files?.length) handleFiles(e.dataTransfer.files); });
 }
 
-window.addEventListener("resize", () => { if (appMode === "img") { imgModeResize(); return; } view.fitted = false; draw(); });
+window.addEventListener("dragover", (e) => { if (appMode === "overlay") { e.preventDefault(); document.getElementById("layout")?.classList.add("drop-hint"); } });
+window.addEventListener("dragleave", () => { document.getElementById("layout")?.classList.remove("drop-hint"); });
+window.addEventListener("drop", (e) => {
+  if (appMode !== "overlay") return;
+  e.preventDefault();
+  document.getElementById("layout")?.classList.remove("drop-hint");
+  if (e.dataTransfer?.files?.length) handleFiles(e.dataTransfer.files);
+});
+window.addEventListener("resize", () => {
+  if (appMode === "img") { imgModeResize(); return; }
+  if (!canvas || !canvas.isConnected) return;
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  if (view.fitted && lastCanvasW && lastCanvasH && w > 0 && h > 0) {
+    view.ox += (w - lastCanvasW) / 2;
+    view.oy += (h - lastCanvasH) / 2;
+  } else if (!view.fitted) {
+    fitView();
+  }
+  lastCanvasW = w; lastCanvasH = h;
+  draw();
+});
 renderAll();
 
 // API de prueba (solo lectura de estado)
@@ -1153,6 +1242,8 @@ renderAll();
   setPasses: (ids: number[]) => { for (const p of S.passes) S.passOn[p.id] = ids.includes(p.id); recompute(false); renderAll(); },
   img: imgModeDebug,
   mode: () => appMode,
+  view: () => ({ ...view }),
+  ovMode: () => ovMode ? { ...ovMode } : null,
 };
 
 function renderOvRealDimsHtml(): string {
@@ -1229,10 +1320,11 @@ function bindAcomodoOverlay() {
 
 function restoreOvHud() {
   if (!ovMode || !ovHud || !canvas || !canvas.isConnected) return;
-  if (!ovHud.isConnected) (canvas.parentElement || document.body).appendChild(ovHud);
+  mountOvHud();
   ovHud.hidden = false;
   canvas.classList.add(ovMode.kind === "drag" ? "ac-drag" : "ac-tap");
-  const b = document.getElementById(ovMode.kind === "drag" ? "btnAcDrag" : "btnAcTwo");
+  const btnId = ovMode.kind === "drag" ? "btnAcDrag" : ovMode.kind === "measure" ? "btnOvDimTwo" : "btnAcTwo";
+  const b = document.getElementById(btnId);
   if (b) { b.classList.add("on"); b.setAttribute("aria-pressed", "true"); }
   updateOvHud();
 }
